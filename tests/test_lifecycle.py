@@ -397,6 +397,31 @@ def test_idle_exit_after_no_heartbeat(tmp_path):
         assert app.state.jobs._closed is True
 
 
+def test_no_idle_exit_while_an_app_update_installs(tmp_path):
+    """The "Installing…" page sends no heartbeat (it is self-contained), and
+    staging an update on a slow stick takes well over the idle timeout:
+    idle exit must wait for the install, or it kills it half way."""
+    now = [0.0]
+    app, _home, _libs = _app(
+        tmp_path, portable=True, clock=lambda: now[0],
+        idle_timeout_s=300.0, idle_check_s=0.01,
+    )
+    updates = app.state.app_updates
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        updates.phase = "installing"
+        now[0] = 1000.0
+        time.sleep(0.1)
+        assert app.state.server.should_exit is False
+        # The install failed: its message gets a full timeout to be read,
+        # then idle exit applies again.
+        updates.phase = "failed"
+        time.sleep(0.1)
+        assert app.state.server.should_exit is False
+        now[0] = 1400.0
+        assert _wait_for(lambda: app.state.server.should_exit is True)
+
+
 def test_no_idle_exit_outside_portable_mode(tmp_path):
     now = [0.0]
     app, _home, _libs = _app(

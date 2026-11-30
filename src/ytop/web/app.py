@@ -731,6 +731,12 @@ def create_app(
         while not idle_stop.wait(idle_check_s):
             if app.state.stopping:
                 return
+            if releases.busy:
+                # The "Installing…" page sends no heartbeat, and staging on
+                # a slow stick outlasts the timeout: an install counts as a
+                # page open, so a failure still shows before idle exit.
+                app.state.last_heartbeat = clock()
+                continue
             silent = clock() - app.state.last_heartbeat
             if silent > idle_timeout_s and active_job_count() == 0:
                 # Not forced: a job that started since the count wins.

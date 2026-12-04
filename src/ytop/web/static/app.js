@@ -11,6 +11,7 @@ import {
 import { restoreScroll, initLiveRefresh, initDownloadsLive } from "./js/live.js";
 import { initLifecycle } from "./js/lifecycle.js";
 import { initBrowse } from "./js/browse.js";
+import { initReviewShared } from "./js/review.js";
 
 const data = parseWatchData();
 
@@ -30,6 +31,7 @@ function init() {
   initLiveRefresh();
   initDownloadsLive();
   initLifecycle();
+  initReviewShared();
   if (window.location.hash === "#transcript") {
     const tab = $('.tab[data-tab="transcript"]');
     if (tab) tab.click();

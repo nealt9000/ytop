@@ -118,17 +118,29 @@ def test_copy_video_meta_keeps_ref_and_sets_playlist(layout: LibraryLayout, tmp_
     assert not (dest / "junk.part").exists()
 
 
-def test_cached_index_is_rescanned_only_after_a_bump(layout: LibraryLayout):
+def test_cached_index_looks_up_only_bumped_videos(layout: LibraryLayout, monkeypatch):
     from ytop.yt import shared
 
     _, first = shared.cached_index(layout)
     assert shared.cached_index(layout)[1] is first
-    add_playlist(layout, PL2, "Second", [("vidN", "New")])
+    add_playlist(layout, PL2, "Second", [("vidN", "New"), ("vidO", "Other")])
     assert shared.cached_index(layout)[1].find("vidN") is None  # no bump yet
 
+    monkeypatch.setattr(shared.MediaIndex, "build", None)  # no rescan from here
     before = shared.generation(layout.root)
-    shared.bump(layout.root)
+    shared.bump(layout.root, "vidN")
     assert shared.generation(layout.root) == before + 1
-    generation, rebuilt = shared.cached_index(layout)
+    assert shared.touched_since(layout.root, "vidN", before)
+    assert not shared.touched_since(layout.root, "vidO", before)
+    generation, updated = shared.cached_index(layout)
     assert generation == before + 1
-    assert rebuilt is not first and rebuilt.find("vidN") is not None
+    assert updated is first
+    assert updated.find("vidN") is not None
+    assert updated.find("vidO") is None  # not bumped: not looked at
+    assert updated.find("vidS") is not None
+
+    # A bumped video whose media went is dropped.
+    ref = read_json(layout.video_meta_dir(PL2, "vidN") / "meta.json")["files"]["media"]
+    (layout.media_root / ref).unlink()
+    shared.bump(layout.root, "vidN")
+    assert shared.cached_index(layout)[1].find("vidN") is None

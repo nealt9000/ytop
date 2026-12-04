@@ -12,8 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ytop.layout import LibraryLayout
-from ytop.publish import iter_video_metas
-from ytop.yt.metadata import find_media, read_json, video_directory, write_json
+from ytop.publish import folder_owner, iter_video_metas
+from ytop.yt.metadata import (
+    find_media,
+    media_of,
+    read_json,
+    video_directory,
+    write_json,
+)
 from ytop.yt.probe import JobCancelled, ProbedItem
 
 _TIER = re.compile(r"^(\d+)p$")
@@ -37,70 +43,126 @@ def _first_component(ref: str) -> str:
     return ref.replace("\\", "/").split("/", 1)[0]
 
 
+class _Playlists:
+    """``playlist.json`` documents, each read once, and which playlist's media
+    folder is which."""
+
+    def __init__(self, layout: LibraryLayout):
+        self._layout = layout
+        self._docs: dict[str, dict] = {}
+        self.owner_by_folder: dict[str, str] = {}
+
+    def get(self, pid: str) -> dict:
+        if pid not in self._docs:
+            doc = read_json(self._layout.playlist_meta_dir(pid) / "playlist.json") or {}
+            self._docs[pid] = doc
+            if doc.get("folder"):
+                self.owner_by_folder.setdefault(str(doc["folder"]), pid)
+        return self._docs[pid]
+
+
+# video id -> media ref -> [(playlist_id, meta dir, meta)]
+_Found = dict[str, dict[str, list[tuple[str, Path, dict]]]]
+
+
+def _gather(
+    layout: LibraryLayout, playlists: _Playlists, video_ids: list[str] | None = None
+) -> _Found:
+    """The entries whose media is on disk, by video id and media ref."""
+    found: _Found = {}
+    for pid, vid, meta_path, meta in iter_video_metas(layout, video_ids):
+        playlists.get(pid)
+        if video_ids is not None and vid not in video_ids:
+            continue
+        if media_of(layout, meta) is None:  # the meta in hand: no second read
+            continue
+        ref = meta["files"]["media"]
+        found.setdefault(vid, {}).setdefault(ref, []).append((pid, meta_path.parent, meta))
+    return found
+
+
+def _shared_copy(
+    vid: str,
+    by_ref: dict[str, list[tuple[str, Path, dict]]],
+    playlists: _Playlists,
+    owner_of: Callable[[str], str | None],
+) -> SharedCopy:
+    chosen = None  # prefer a ref whose owner playlist references it
+    for ref, entries in by_ref.items():
+        owner = owner_of(ref)
+        owned = next((e for e in entries if e[0] == owner), None)
+        if owned is not None:
+            chosen = (ref, entries, owner, owned)
+            break
+    if chosen is None:
+        ref, entries = next(iter(by_ref.items()))
+        owner = owner_of(ref) or entries[0][0]
+        chosen = (ref, entries, owner, entries[0])
+    ref, entries, owner, source = chosen
+    doc = playlists.get(owner)
+    options = doc.get("options") if isinstance(doc.get("options"), dict) else {}
+    fmt = source[2].get("format")
+    fmt = fmt if isinstance(fmt, dict) else {}
+    height = fmt.get("height")
+    quality = options.get("quality")
+    audio_id = fmt.get("audio_id")
+    return SharedCopy(
+        video_id=vid,
+        relative_media=ref,
+        owner_id=owner,
+        owner_title=str(doc.get("title") or owner),
+        source_dir=source[1],
+        height=height if isinstance(height, int) else None,
+        audio_id=str(audio_id) if audio_id else None,
+        owner_quality=str(quality) if quality else None,
+        owner_preserve_audio=bool(options.get("preserve_audio")),
+        playlists=tuple(
+            (pid, str(playlists.get(pid).get("title") or pid))
+            for pid, _, _ in entries
+        ),
+    )
+
+
 class MediaIndex:
     def __init__(self, copies: dict[str, SharedCopy]):
         self._copies = copies
 
     @classmethod
     def build(cls, layout: LibraryLayout) -> "MediaIndex":
-        playlists: dict[str, dict] = {}
-        owner_by_folder: dict[str, str] = {}
+        playlists = _Playlists(layout)
+        found = _gather(layout, playlists)
 
-        def playlist(pid: str) -> dict:
-            if pid not in playlists:
-                doc = read_json(layout.playlist_meta_dir(pid) / "playlist.json") or {}
-                playlists[pid] = doc
-                if doc.get("folder"):
-                    owner_by_folder.setdefault(str(doc["folder"]), pid)
-            return playlists[pid]
+        def owner_of(ref: str) -> str | None:
+            return playlists.owner_by_folder.get(_first_component(ref))
 
-        # video id -> media ref -> [(playlist_id, meta dir, meta)]
-        found: dict[str, dict[str, list[tuple[str, Path, dict]]]] = {}
-        for pid, vid, meta_path, meta in iter_video_metas(layout):
-            playlist(pid)
-            video_dir = meta_path.parent
-            if find_media(layout, video_dir) is None:
-                continue
-            ref = meta["files"]["media"]
-            found.setdefault(vid, {}).setdefault(ref, []).append((pid, video_dir, meta))
+        return cls({
+            vid: _shared_copy(vid, by_ref, playlists, owner_of)
+            for vid, by_ref in found.items()
+        })
 
-        copies: dict[str, SharedCopy] = {}
-        for vid, by_ref in found.items():
-            chosen = None  # prefer a ref whose owner playlist references it
-            for ref, entries in by_ref.items():
-                owner = owner_by_folder.get(_first_component(ref))
-                owned = next((e for e in entries if e[0] == owner), None)
-                if owned is not None:
-                    chosen = (ref, entries, owner, owned)
-                    break
-            if chosen is None:
-                ref, entries = next(iter(by_ref.items()))
-                owner = owner_by_folder.get(_first_component(ref)) or entries[0][0]
-                chosen = (ref, entries, owner, entries[0])
-            ref, entries, owner, source = chosen
-            doc = playlist(owner)
-            options = doc.get("options") if isinstance(doc.get("options"), dict) else {}
-            fmt = source[2].get("format")
-            fmt = fmt if isinstance(fmt, dict) else {}
-            height = fmt.get("height")
-            quality = options.get("quality")
-            audio_id = fmt.get("audio_id")
-            copies[vid] = SharedCopy(
-                video_id=vid,
-                relative_media=ref,
-                owner_id=owner,
-                owner_title=str(doc.get("title") or owner),
-                source_dir=source[1],
-                height=height if isinstance(height, int) else None,
-                audio_id=str(audio_id) if audio_id else None,
-                owner_quality=str(quality) if quality else None,
-                owner_preserve_audio=bool(options.get("preserve_audio")),
-                playlists=tuple(
-                    (pid, str(playlist(pid).get("title") or pid))
-                    for pid, _, _ in entries
-                ),
-            )
-        return cls(copies)
+    def refresh(self, layout: LibraryLayout, video_ids: list[str]) -> None:
+        """Look ``video_ids`` up again on disk (their folders only, not the
+        whole library) and update their entries in place."""
+        if not video_ids:
+            return
+        playlists = _Playlists(layout)
+        found = _gather(layout, playlists, video_ids)
+        owners: dict[str, str | None] = {}
+
+        def owner_of(ref: str) -> str | None:
+            folder = _first_component(ref)
+            if folder in playlists.owner_by_folder:
+                return playlists.owner_by_folder[folder]
+            if folder not in owners:  # a playlist without these videos
+                owners[folder] = folder_owner(layout, ref)
+            return owners[folder]
+
+        for vid in video_ids:
+            by_ref = found.get(vid)
+            if by_ref:
+                self._copies[vid] = _shared_copy(vid, by_ref, playlists, owner_of)
+            else:
+                self._copies.pop(vid, None)
 
     def find(self, video_id: str) -> SharedCopy | None:
         return self._copies.get(video_id)
@@ -119,11 +181,14 @@ def _root_key(root: Path) -> str:
 
 
 # Per library: a count of media publishes and references written by
-# downloads, and the media index built at a given count.  A cached index is
-# reused until the count moves.
+# downloads, the count at which each video id was last touched, and the media
+# index as of a given count.  A cached index is brought up to date by looking
+# up again only the ids touched since, never by rescanning the library.
 _GENERATIONS: dict[str, int] = {}
+_TOUCHED: dict[str, dict[str, int]] = {}
 _INDEXES: dict[str, tuple[int, MediaIndex]] = {}
 _GENERATION_LOCK = threading.Lock()
+_REFRESH_LOCK = threading.Lock()
 
 
 def generation(root: Path) -> int:
@@ -131,19 +196,27 @@ def generation(root: Path) -> int:
         return _GENERATIONS.get(_root_key(root), 0)
 
 
-def bump(root: Path) -> None:
-    """Note that media was published or a reference written in ``root``'s
-    library, so cached indexes are rebuilt."""
+def bump(root: Path, video_id: str) -> None:
+    """Note that ``video_id``'s media was published or a reference to it
+    written in ``root``'s library, so it is looked up again."""
     key = _root_key(root)
     with _GENERATION_LOCK:
-        _GENERATIONS[key] = _GENERATIONS.get(key, 0) + 1
+        count = _GENERATIONS.get(key, 0) + 1
+        _GENERATIONS[key] = count
+        _TOUCHED.setdefault(key, {})[video_id] = count
+
+
+def touched_since(root: Path, video_id: str, since: int) -> bool:
+    """Whether ``video_id`` was bumped after generation ``since``."""
+    with _GENERATION_LOCK:
+        return _TOUCHED.get(_root_key(root), {}).get(video_id, 0) > since
 
 
 def fresh_index(layout: LibraryLayout) -> tuple[int, MediaIndex]:
     """A newly scanned index (cached for :func:`cached_index`) and the
     generation it was built at."""
     key = _root_key(layout.root)
-    built_at = generation(layout.root)  # read first: a later bump rebuilds
+    built_at = generation(layout.root)  # read first: a later bump is redone
     index = MediaIndex.build(layout)
     with _GENERATION_LOCK:
         current = _INDEXES.get(key)
@@ -153,14 +226,27 @@ def fresh_index(layout: LibraryLayout) -> tuple[int, MediaIndex]:
 
 
 def cached_index(layout: LibraryLayout) -> tuple[int, MediaIndex]:
-    """The library's index, rescanned only if media was published or a
-    reference written since the cached one was built."""
-    with _GENERATION_LOCK:
-        key = _root_key(layout.root)
-        current = _INDEXES.get(key)
-        if current is not None and current[0] == _GENERATIONS.get(key, 0):
-            return current
-    return fresh_index(layout)
+    """The library's index: the cached one with the videos touched since it
+    was made looked up again, or a full scan when there is none yet."""
+    key = _root_key(layout.root)
+    with _REFRESH_LOCK:
+        with _GENERATION_LOCK:
+            current = _INDEXES.get(key)
+            now = _GENERATIONS.get(key, 0)
+            if current is not None and current[0] == now:
+                return current
+            stale = None if current is None else [
+                vid for vid, count in _TOUCHED.get(key, {}).items()
+                if count > current[0]
+            ]
+        if current is None or stale is None:
+            return fresh_index(layout)
+        index = current[1]
+        index.refresh(layout, stale)
+        with _GENERATION_LOCK:
+            if _INDEXES.get(key) is current:
+                _INDEXES[key] = (now, index)
+        return now, index
 
 
 def annotate(

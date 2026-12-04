@@ -76,8 +76,8 @@ from .shared import (
     claim,
     copy_video_meta,
     fresh_index,
-    generation,
     own_media,
+    touched_since,
 )
 from .signin import using_signin
 
@@ -305,7 +305,7 @@ def _download_media(
     if staged is None:
         raise RuntimeError("yt-dlp reported success but produced no media file")
     media = publish_download(layout, playlist_id, item.id, staged, repointed=repointed)
-    bump(layout.root)
+    bump(layout.root, item.id)
     shutil.rmtree(partial, ignore_errors=True)
     return media, "downloaded"
 
@@ -453,6 +453,19 @@ def _audio_track_rows(
     return rows
 
 
+def _tracks_on_disk(meta: dict, audio_home: Path) -> list[dict]:
+    """``meta``'s audio track rows whose file (if any) is still in
+    ``audio_home``: a row is never kept for a track that was removed."""
+    rows = meta.get("audio_tracks")
+    if not isinstance(rows, list):
+        return []
+    return [
+        row for row in rows
+        if isinstance(row, dict)
+        and (not row.get("file") or (audio_home / str(row["file"])).is_file())
+    ]
+
+
 def _entry(
     item: ProbedItem,
     *,
@@ -511,7 +524,7 @@ def _write_reference(
         if media is None:
             shutil.rmtree(vdir, ignore_errors=True)
             return None
-    bump(layout.root)
+    bump(layout.root, item.id)
     refresh_video_quietly(layout, playlist_id, item.id)
     return media
 
@@ -606,17 +619,18 @@ def _process_item(
     A video whose media is in another playlist of the library
     (``item.shared_from``) gets a reference to that file instead of a
     download.  The video id is held for the whole step, so two jobs never
-    fetch it at once.  The item is looked up again (in an index rescanned
-    only after media was published) when it waited, when downloads have
-    published since it was annotated at ``annotated_at``, and just before
-    fetching media, so a copy that arrived meanwhile is referenced instead.
+    fetch it at once.  The item is looked up again (in a cached index that
+    re-reads only the videos touched since it was made) when it waited, when
+    its video was published or referenced since it was annotated at
+    ``annotated_at``, and just before fetching media, so a copy that arrived
+    meanwhile is referenced instead.
     ``refresh_shared=False`` keeps the stored details of shared files on a
     refresh (``refresh_existing``)."""
     playlist_id = str(playlist.get("id") or "")
     quiet = bool(kwargs.get("quiet"))
     with claim(layout.root, item.id, cancel=kwargs.get("cancel")) as waited:
         if (waited or item.queued_elsewhere or annotated_at is None
-                or generation(layout.root) != annotated_at):
+                or touched_since(layout.root, item.id, annotated_at)):
             annotate([item], cached_index(layout)[1], layout, playlist_id)
         refresh = bool(kwargs.get("refresh_existing")) and (
             refresh_shared or not item.also_in
@@ -686,9 +700,14 @@ def _keep_or_reread_existing(
     return None
 
 
-def _shared_upgrade_wanted(item: ProbedItem, vdir: Path, preserve_audio: bool) -> bool:
+def _shared_upgrade_wanted(
+    item: ProbedItem, vdir: Path, preserve_audio: bool, audio_language: str
+) -> bool:
     """Whether YouTube now offers more than the shared file on disk: a taller
-    video, or the high-quality audio the stored copy was made without."""
+    video, or the high-quality audio the stored copy was made without.  An
+    audio upgrade never lowers the stored height: a selection below it is
+    made again at the stored height (``item.selection`` then holds it), and
+    with nothing that tall on offer the file is kept."""
     assert item.selection is not None
     fmt = (read_json(vdir / "meta.json") or {}).get("format") or {}
     stored = fmt.get("height") if isinstance(fmt.get("height"), int) else None
@@ -696,14 +715,22 @@ def _shared_upgrade_wanted(item: ProbedItem, vdir: Path, preserve_audio: bool) -
     if offered > (stored or 0):
         return True
     copy = item.shared_from
-    standard_audio = (
-        preserve_audio and copy is not None and not copy.owner_preserve_audio
-    )
-    audio = item.selection.audio
-    return bool(
-        standard_audio and audio is not None
-        and str(fmt.get("audio_id") or "") != str(audio.get("format_id"))
-    )
+    if not (preserve_audio and copy is not None and not copy.owner_preserve_audio):
+        return False
+    selection = item.selection
+    if stored is not None and offered < stored:
+        try:
+            selection = select_format(item.info or {}, audio_language, stored,
+                                      preserve_audio=True)
+        except Exception:  # noqa: BLE001 - nothing usable: keep the file
+            return False
+        if (selection.video.get("height") or 0) < stored:
+            return False
+    audio = selection.audio
+    if audio is None or str(fmt.get("audio_id") or "") == str(audio.get("format_id")):
+        return False
+    item.selection = selection
+    return True
 
 
 def _share_details(
@@ -827,7 +854,8 @@ def _process_item_body(
           and item.selection is not None):
         media = find_media(layout, vdir)
         if media is not None:
-            if not _shared_upgrade_wanted(item, vdir, preserve_audio):
+            if not _shared_upgrade_wanted(item, vdir, preserve_audio,
+                                          config.audio_language):
                 return _keep_existing(item, layout, playlist_id, vdir, media, lock,
                                       quiet=quiet)
             # Replaces the one shared file, for every playlist using it.
@@ -930,9 +958,10 @@ def _process_item_body(
         # The media on disk was produced by an older policy and contains a
         # different audio track.  Do not relabel it as the newly selected one;
         # a forced re-download will replace it.
-        tracks = existing_meta.get("audio_tracks") or []
-    elif not tracks and existing_meta.get("audio_tracks"):
-        tracks = existing_meta["audio_tracks"]
+        tracks = _tracks_on_disk(existing_meta, audio_home)
+    elif not tracks and status != "downloaded":
+        # New media lists only its own tracks; old rows describe old media.
+        tracks = _tracks_on_disk(existing_meta, audio_home)
 
     meta = normalize_video(
         item.info,

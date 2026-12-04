@@ -626,3 +626,127 @@ def test_gather_audio_merges_into_the_owners_tracks(tmp_path: Path):
     assert (owner / "audio" / "249-1.webm").read_bytes() == b"owner es"
     assert (owner / "audio" / "250-2.webm").read_bytes() == b"fr"
     assert not (referrer / "audio").exists()
+
+
+# --- final-review fixes -------------------------------------------------------
+
+
+def _audio_upgrade_at_low_tier(tmp_path: Path, two_playlists, *, still_tall: bool):
+    """PL1 = [vidS] stored at 1080p with standard audio; PL2 = [vidS] is
+    reviewed at 360p with high-quality audio and "Upgrade", YouTube now
+    offering better audio (and 1080p only with ``still_tall``)."""
+    calls, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    state["pl"] = "PL1"
+    entry = item(1, "vidS")
+    video_240, audio_low = entry.info["formats"]
+    entry.info["formats"] = [video_240, audio_low, TALL]
+    state["items"] = [entry]
+    download_mod.fetch_playlist("PL1", Config(), library_root=layout.root)
+    assert _meta(layout, "PL1", "vidS")["format"]["height"] == 1080
+    before = _meta(layout, "PL1", "vidS")["files"]["media"]
+    calls.clear()
+    probe = _review(layout.root, state, "PL2", ["vidS"])
+    state["items"][0].info["formats"] = (
+        [video_240, audio_low, RICH_AUDIO] + ([TALL] if still_tall else [])
+    )
+    download_mod.download_probe(
+        probe, Config(), library_root=layout.root,
+        quality="360p", max_height=360, preserve_audio=True, upgrade_shared=True,
+    )
+    return layout, calls, before
+
+
+def test_audio_upgrade_keeps_the_stored_height(tmp_path: Path, two_playlists):
+    layout, calls, _ = _audio_upgrade_at_low_tier(tmp_path, two_playlists,
+                                                  still_tall=True)
+
+    assert calls == ["vidS"]
+    owner, referrer = _meta(layout, "PL1", "vidS"), _meta(layout, "PL2", "vidS")
+    assert owner["files"]["media"] == referrer["files"]["media"]
+    assert owner["format"]["height"] == referrer["format"]["height"] == 1080
+    assert owner["format"]["audio_id"] == "251"
+
+
+def test_audio_upgrade_without_the_stored_height_keeps_the_file(
+    tmp_path: Path, two_playlists
+):
+    layout, calls, before = _audio_upgrade_at_low_tier(tmp_path, two_playlists,
+                                                       still_tall=False)
+
+    assert calls == []
+    assert len(_media_files(layout.root)) == 1
+    for pid in ("PL1", "PL2"):
+        meta = _meta(layout, pid, "vidS")
+        assert meta["files"]["media"] == before
+        assert meta["format"]["height"] == 1080
+
+
+def test_adding_a_shared_playlist_scans_the_library_a_fixed_number_of_times(
+    tmp_path: Path, two_playlists, monkeypatch
+):
+    """Each reference written must not make the next item rescan every
+    meta.json on the (slow, FAT) stick."""
+    _, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    ids = [f"vid{n}" for n in range(8)]
+    _add(layout.root, state, "PL1", ids)
+    builds: list[int] = []
+    real_build = shared_mod.MediaIndex.build.__func__
+
+    def counting_build(cls, layout):
+        builds.append(1)
+        return real_build(cls, layout)
+
+    monkeypatch.setattr(shared_mod.MediaIndex, "build", classmethod(counting_build))
+
+    _add(layout.root, state, "PL2", ids)
+
+    assert len(builds) <= 2, len(builds)  # the review's scan and the job's
+    for vid in ids:
+        assert (_meta(layout, "PL2", vid)["files"]["media"]
+                == _meta(layout, "PL1", vid)["files"]["media"])
+
+
+def test_index_build_reads_each_meta_once(tmp_path: Path, two_playlists, monkeypatch):
+    from ytop import publish as publish_mod
+    from ytop.yt import metadata as metadata_mod
+
+    _, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    _add(layout.root, state, "PL1", ["vidA", "vidS"])
+    reads: list[str] = []
+    for module in (publish_mod, metadata_mod, shared_mod):
+        real = module.read_json
+
+        def counting(path, _real=real):
+            if Path(path).name == "meta.json":
+                reads.append(str(path))
+            return _real(path)
+
+        monkeypatch.setattr(module, "read_json", counting)
+
+    index = shared_mod.MediaIndex.build(layout)
+
+    assert index.find("vidS") is not None
+    assert sorted(reads) == sorted(set(reads)) and len(reads) == 2
+
+
+def test_forced_fetch_without_alternates_lists_no_missing_tracks(
+    tmp_path: Path, two_playlists
+):
+    """A forced fetch whose new selection keeps no alternate audio removes
+    the old tracks: no entry may still list them."""
+    layout, config, entry, _ = _es_shared(tmp_path, two_playlists)
+    assert _tracks_resolve(layout, "PL1") == ["audio/249-1.webm"]
+    entry.info["formats"] = [
+        {"format_id": "18", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2",
+         "height": 360, "width": 640, "fps": 30, "ext": "mp4"},
+    ]
+
+    download_mod.fetch_playlist("PL2", config, library_root=layout.root, force=True)
+
+    assert (_meta(layout, "PL1", "vidS")["files"]["media"]
+            == _meta(layout, "PL2", "vidS")["files"]["media"])
+    _tracks_resolve(layout, "PL1")
+    _tracks_resolve(layout, "PL2")

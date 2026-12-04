@@ -28,12 +28,12 @@ import os
 import shutil
 import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from ytop.fsnames import plan_names, safe_name
-from ytop.layout import UNGROUPED_FOLDER, UNGROUPED_ID, LibraryLayout
+from ytop.layout import UNGROUPED_FOLDER, UNGROUPED_ID, LibraryLayout, safe_id
 from ytop.transcripts.store import read_transcript, segments_from_doc
 from ytop.yt.metadata import (
     fsync_dir,
@@ -96,10 +96,21 @@ def _iter_playlists(layout: LibraryLayout) -> Iterator[tuple[Path, dict]]:
             yield path, doc
 
 
-def iter_video_metas(layout: LibraryLayout) -> Iterator[tuple[str, str, Path, dict]]:
-    """Yield ``(playlist_id, video_id, meta.json path, meta)`` for the library."""
+def iter_video_metas(
+    layout: LibraryLayout, video_ids: Iterable[str] | None = None
+) -> Iterator[tuple[str, str, Path, dict]]:
+    """Yield ``(playlist_id, video_id, meta.json path, meta)`` for the library,
+    or only for ``video_ids`` (their folders alone are read)."""
     if not layout.meta_root.is_dir():
         return
+    wanted: list[str] | None = None
+    if video_ids is not None:
+        wanted = []
+        for video_id in dict.fromkeys(video_ids):
+            try:
+                wanted.append(safe_id(video_id))
+            except ValueError:
+                continue
     for playlist_dir in sorted(layout.meta_root.iterdir()):
         if not playlist_dir.is_dir() or playlist_dir.name.startswith("."):
             continue
@@ -108,7 +119,11 @@ def iter_video_metas(layout: LibraryLayout) -> Iterator[tuple[str, str, Path, di
         videos_dir = playlist_dir / "videos"
         if not videos_dir.is_dir():
             continue
-        for video_dir in sorted(videos_dir.iterdir()):
+        video_dirs = (
+            sorted(videos_dir.iterdir()) if wanted is None
+            else [videos_dir / name for name in wanted]
+        )
+        for video_dir in video_dirs:
             path = video_dir / META_FILE
             meta = read_json(path)
             if meta is None:

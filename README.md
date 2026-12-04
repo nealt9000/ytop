@@ -295,8 +295,8 @@ ytop --library <path> <command>        # pick the launch library
 `fetch` syncs: new items are added, existing media is not re-downloaded, and
 nothing is deleted. A video already anywhere in the library (any playlist) is
 reused by reference instead of being downloaded again, and an upgrade replaces
-that one shared file for every playlist. Videos already downloaded are not read from YouTube again
-(only a changed title is taken from the playlist listing), so a sync costs only
+that one shared file for every playlist. Videos already downloaded are not read
+from YouTube again (only a changed title is taken from the playlist listing), so a sync costs only
 the new videos; `--refresh` re-reads their descriptions, thumbnails, audio
 tracks and missing transcripts too. After raising the quality setting,
 `--upgrade` re-downloads only the videos saved below it (those at or above it

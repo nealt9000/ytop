@@ -466,14 +466,18 @@ refreshes while probing and then shows:
   the playlist listing). **Also refresh the N videos already downloaded**
   re-reads them during the download (descriptions, thumbnails, extra audio,
   missing transcripts);
-- a video that is already anywhere in the library (any playlist, any drive) is
-  shown as “already on the stick · in <playlist>”, left out of the size estimates
-  and referenced rather than read or downloaded again. When one of these is
-  below the quality or audio choice, a **Keep / Upgrade** notice offers to
-  replace the shared file (Keep is preselected). With the refresh tick on, a
-  **Skip / Refresh all** notice covers the shared ones (Skip is preselected).
-  Upgrading replaces the one shared file, so every playlist that references it
-  gets the new copy;
+- a video that is already anywhere in this library (any playlist; other
+  libraries are never consulted) is shown as “already on the stick · in
+  <playlist>”, left out of the size estimates and referenced rather than read or
+  downloaded again. One another job is still downloading shows “being downloaded
+  by another job”. When a shared video is below the quality or audio choice, a
+  **Keep / Upgrade** notice offers to replace the shared file (Keep is
+  preselected). Upgrading replaces the one shared file, so every playlist that
+  references it gets the new copy; the notice says so (“N of these are also in
+  other playlists (...); they get the upgrade too.”). With the refresh tick on,
+  a **Skip / Refresh all** notice covers the shared ones (Skip is preselected).
+  Refresh and Skip never download media: refresh re-reads details only, and a
+  skipped shared video is still referenced using its stored details;
 - a policy choice (**Efficient** or **Native**), an optional **Keep
   high-quality audio** tick for music playlists, then **Download playlist**.
 
@@ -750,8 +754,8 @@ Against the real GEB library:
   Removing the owner hands the file to a referencing playlist.
 - Cross-playlist reuse: an upgrade replaces the shared file in place for every
   playlist. The swap is journalled in `.ytopreplace-<id>.json` in the metadata
-  root, beside the move journals, and repaired on the next start (if the new
-  file exists the references are repointed and the old file removed; otherwise
+  root, beside the move journals, and repaired on the next start and before
+  every later move or publish batch (if the new file exists the references are repointed and the old file removed; otherwise
   the journal is dropped). An older ytop ignores the journal; at worst it leaves
   two copies, never a missing file.
 - The per-video claim that stops two jobs downloading the same video only

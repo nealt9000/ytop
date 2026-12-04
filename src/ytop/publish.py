@@ -814,6 +814,7 @@ def _finish_replacements(layout: LibraryLayout) -> int:
         owner, old, new = (doc.data.get(key) for key in ("owner", "old", "new"))
         if not (
             isinstance(owner, str) and owner
+            and isinstance(old, str) and isinstance(new, str)
             and _safe_relative(old) and _safe_relative(new) and old != new
         ):
             log.warning("ignoring invalid replace journal %s", journal)

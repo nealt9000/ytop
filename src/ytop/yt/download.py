@@ -7,6 +7,7 @@ its readable name in ``YTOP Library/<folder>/`` and the partial dir removed.
 
 from __future__ import annotations
 
+import os
 import shutil
 import threading
 import time
@@ -22,7 +23,7 @@ from ..config import Config
 from ..fsinfo import fits_on
 from ..index import refresh_video_quietly
 from ..layout import LibraryLayout, read_library
-from ..publish import PUBLISH_LOCK, iter_video_metas, playlist_folder, publish_download
+from ..publish import PUBLISH_LOCK, folder_owner, playlist_folder, publish_download
 from ..toolchain import ffmpeg_path
 from ..transcripts.fetch import (
     TranscriptResult,
@@ -232,6 +233,7 @@ def _download_media(
     cancel: Callable[[], bool] | None = None,
     preserve_audio: bool = False,
     max_height: int | None = None,
+    repointed: list[Path] | None = None,
 ) -> tuple[Path, str]:
     video_dir = video_directory(layout, playlist_id, item.id)
     if not force:
@@ -302,7 +304,7 @@ def _download_media(
     staged = _staged_media(partial)
     if staged is None:
         raise RuntimeError("yt-dlp reported success but produced no media file")
-    media = publish_download(layout, playlist_id, item.id, staged)
+    media = publish_download(layout, playlist_id, item.id, staged, repointed=repointed)
     bump(layout.root)
     shutil.rmtree(partial, ignore_errors=True)
     return media, "downloaded"
@@ -704,31 +706,68 @@ def _shared_upgrade_wanted(item: ProbedItem, vdir: Path, preserve_audio: bool) -
     )
 
 
-def _share_format(
-    layout: LibraryLayout, playlist_id: str, video_id: str, meta: dict
-) -> list[tuple[str, str]]:
-    """Give every other entry for the media just fetched (a shared file
-    replaced in place) its ``format`` and ``audio_tracks``: they describe
+def _share_format(meta: dict, repointed: list[Path]) -> list[tuple[str, str]]:
+    """Give the other entries a shared-file replacement pointed at the new
+    media (``repointed``) its ``format`` and ``audio_tracks``: they describe
     the one file.  Each entry's own details (title, description, thumbnail,
     playlist place) stay.  The caller holds ``PUBLISH_LOCK``.  Returns the
-    entries changed."""
+    ``(playlist id, video id)`` of the entries changed."""
     ref = (meta.get("files") or {}).get("media")
     if not ref:
         return []
     shared = {key: meta[key] for key in ("format", "audio_tracks") if key in meta}
     changed: list[tuple[str, str]] = []
-    for pid, vid, path, other in iter_video_metas(layout):
-        if (pid, vid) == (playlist_id, video_id):
+    for path in repointed:
+        other = read_json(path)
+        if other is None:
             continue
         files = other.get("files")
         if not isinstance(files, dict) or files.get("media") != ref:
             continue
         if all(other.get(key) == value for key, value in shared.items()):
-            continue
+            continue  # this entry, or one already up to date
         other.update(shared)
         write_json(path, other)
-        changed.append((pid, vid))
+        place = other.get("playlist")
+        pid = place.get("id") if isinstance(place, dict) else None
+        changed.append((str(pid or path.parents[2].name),
+                        str(other.get("id") or path.parent.name)))
     return changed
+
+
+def _alternate_audio_home(
+    layout: LibraryLayout, playlist_id: str, video_id: str, vdir: Path, media: Path
+) -> Path:
+    """The video dir whose ``audio/`` holds ``media``'s alternate audio: the
+    owner's (the playlist whose folder holds the file), so a shared file has
+    one set that every entry finds through its ref; ``vdir`` otherwise.  The
+    caller holds ``PUBLISH_LOCK``."""
+    ref = layout.relative_media(media)
+    owner = folder_owner(layout, ref)
+    if owner is None or owner == playlist_id:
+        return vdir
+    try:
+        home = layout.video_meta_dir(owner, video_id)
+    except ValueError:
+        return vdir
+    files = (read_json(home / "meta.json") or {}).get("files")
+    if not isinstance(files, dict) or files.get("media") != ref:
+        return vdir
+    return home
+
+
+def _gather_audio(vdir: Path, home: Path) -> None:
+    """Leave alternate audio only in ``home``: an ``audio/`` of this entry's
+    own moves there, or is dropped when ``home`` has one already.  The
+    caller holds ``PUBLISH_LOCK``."""
+    mine = vdir / "audio"
+    if home == vdir or not mine.is_dir():
+        return
+    theirs = home / "audio"
+    if theirs.exists():
+        shutil.rmtree(mine, ignore_errors=True)
+    else:
+        os.replace(mine, theirs)
 
 
 def _process_item_body(
@@ -815,11 +854,13 @@ def _process_item_body(
     status = "skipped"
     error: str | None = None
     error_kind: str | None = None
+    repointed: list[Path] = []
     try:
         media, status = _download_media(
             item, layout, playlist_id, config, force, lock,
             quiet=quiet, progress=progress, cancel=cancel,
             preserve_audio=preserve_audio, max_height=max_height,
+            repointed=repointed,
         )
     except JobCancelled:
         raise
@@ -837,10 +878,17 @@ def _process_item_body(
         and str((existing_meta.get("format") or {}).get("audio_id"))
         != str(item.selection.audio.get("format_id"))
     )
+    audio_home = vdir
+    if media is not None:
+        with PUBLISH_LOCK:
+            current = find_media(layout, vdir)
+            if current is not None:
+                audio_home = _alternate_audio_home(layout, playlist_id, item.id, vdir, current)
+                _gather_audio(vdir, audio_home)
     if media is not None and item.selection is not None and not audio_mismatch:
         try:
             alternates = _download_alternate_audio(
-                item, vdir, config, force, lock,
+                item, audio_home, config, force, lock,
                 quiet=quiet, cancel=cancel,
                 cache_root=layout.root,
             )
@@ -852,7 +900,7 @@ def _process_item_body(
                     print(f"    alternate audio failed: {redact(str(exc))}",
                           flush=True)
 
-    tracks = _audio_track_rows(item, vdir, alternates)
+    tracks = _audio_track_rows(item, audio_home, alternates)
     if audio_mismatch:
         # The media on disk was produced by an older policy and contains a
         # different audio track.  Do not relabel it as the newly selected one;
@@ -884,10 +932,7 @@ def _process_item_body(
             media = current
         meta["files"]["media"] = layout.relative_media(media) if media else None
         write_json(vdir / "meta.json", meta)
-        sharers = (
-            _share_format(layout, playlist_id, item.id, meta)
-            if status == "downloaded" else []
-        )
+        sharers = _share_format(meta, repointed)
     refresh_video_quietly(layout, playlist_id, item.id)
     for pid, vid in sharers:
         refresh_video_quietly(layout, pid, vid)

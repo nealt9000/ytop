@@ -422,7 +422,7 @@ def _referenced_media(
     return refs
 
 
-def _folder_owner(layout: LibraryLayout, relative: str) -> str | None:
+def folder_owner(layout: LibraryLayout, relative: str) -> str | None:
     """The playlist whose media folder holds ``relative``, if any."""
     folder = relative.split("/", 1)[0]
     for path, doc in _iter_playlists(layout):
@@ -640,9 +640,16 @@ def sync_playlist_files(layout: LibraryLayout, playlist_id: str) -> SyncReport:
 
 @_serialised
 def publish_download(
-    layout: LibraryLayout, playlist_id: str, video_id: str, staged: Path
+    layout: LibraryLayout,
+    playlist_id: str,
+    video_id: str,
+    staged: Path,
+    *,
+    repointed: list[Path] | None = None,
 ) -> Path:
-    """Move a finished download into its playlist folder and name it."""
+    """Move a finished download into its playlist folder and name it.  When
+    it replaced a shared file, the ``meta.json`` files pointed at the new one
+    are added to ``repointed``."""
     _finish_pending(layout)
     playlist_path = layout.playlist_meta_dir(playlist_id) / PLAYLIST_FILE
     doc = read_json(playlist_path)
@@ -660,8 +667,8 @@ def publish_download(
     ):
         # Other playlists use this file: replace it for all of them rather
         # than fork a second copy.
-        owner = _folder_owner(layout, current) or playlist_id
-        return replace_shared_media(layout, owner, current, staged)
+        owner = folder_owner(layout, current) or playlist_id
+        return replace_shared_media(layout, owner, current, staged, repointed=repointed)
 
     temp = folder / f"{PUBLISH_PREFIX}{uuid.uuid4().hex[:8]}{staged.suffix}"
     shutil.move(staged, temp)
@@ -717,7 +724,12 @@ def _same_device(a: Path, b: Path) -> bool:
 
 @_serialised
 def replace_shared_media(
-    layout: LibraryLayout, owner_id: str, old_relative: str, staged: Path
+    layout: LibraryLayout,
+    owner_id: str,
+    old_relative: str,
+    staged: Path,
+    *,
+    repointed: list[Path] | None = None,
 ) -> Path:
     """Replace a media file other playlists also reference with ``staged``.
 
@@ -726,7 +738,8 @@ def replace_shared_media(
     at it before the old file and its subtitles are removed.  A journal,
     ``<meta_root>/.ytopreplace-<id>.json``, lets ``recover_rename_journal``
     finish the job after an unplugged stick: renames alone cannot repoint
-    refs to a file under a different name.  Returns the final media path.
+    refs to a file under a different name.  Returns the final media path;
+    the ``meta.json`` files repointed are added to ``repointed``.
     """
     _finish_pending(layout)
     playlist_path = layout.playlist_meta_dir(owner_id) / PLAYLIST_FILE
@@ -753,10 +766,12 @@ def replace_shared_media(
     os.replace(staged, new)
     # The file must be on disk before any ref points at it.
     fsync_dir(folder)
-    repointed = _complete_replacement(
+    changed = _complete_replacement(
         layout, journal, owner_id, old_relative, layout.relative_media(new)
     )
-    for meta_path in repointed:
+    if repointed is not None:
+        repointed.extend(changed)
+    for meta_path in changed:
         ref = _media_ref(read_json(meta_path) or {})
         if ref is not None:
             return layout.media_root / ref

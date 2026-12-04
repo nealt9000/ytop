@@ -479,3 +479,51 @@ def test_standard_audio_upgrade(tmp_path: Path, two_playlists):
     owner, referrer = _meta(layout, "PL1", "vidS"), _meta(layout, "PL2", "vidS")
     assert owner["files"]["media"] == referrer["files"]["media"]
     assert owner["format"]["audio_id"] == referrer["format"]["audio_id"] == "251"
+
+
+EN_ORIGINAL = {"format_id": "249-0", "vcodec": "none", "acodec": "opus", "abr": 50,
+               "language": "en", "format_note": "English original (default), low",
+               "ext": "webm"}
+ES_LOW = {"format_id": "249-1", "vcodec": "none", "acodec": "opus", "abr": 50,
+          "language": "es", "format_note": "Spanish, low", "ext": "webm"}
+ES_MEDIUM = {"format_id": "251-1", "vcodec": "none", "acodec": "opus", "abr": 160,
+             "language": "es", "format_note": "Spanish, medium", "ext": "webm"}
+
+
+def test_referrer_upgrade_keeps_alternate_audio_beside_owner(
+    tmp_path: Path, two_playlists
+):
+    """A shared file's alternate audio lives only beside the owner's meta,
+    whichever playlist fetched the new copy."""
+    from ytop.web.library import _audio_home
+
+    calls, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    config = Config(audio_language="es")  # the English original + a Spanish track
+    entry = item(1, "vidS")
+    video_240 = entry.info["formats"][0]
+    entry.info["formats"] = [video_240, EN_ORIGINAL, ES_LOW]
+    state["items"] = [entry]
+    state["pl"] = "PL1"
+    download_mod.fetch_playlist("PL1", config, library_root=layout.root)
+    state["pl"] = "PL2"
+    download_mod.fetch_playlist("PL2", config, library_root=layout.root)
+    owner_audio = layout.video_meta_dir("PL1", "vidS") / "audio"
+    referrer_audio = layout.video_meta_dir("PL2", "vidS") / "audio"
+    assert [p.name for p in owner_audio.iterdir()] == ["249-1.webm"]
+    assert not referrer_audio.exists()
+
+    entry.info["formats"] = [video_240, EN_ORIGINAL, ES_MEDIUM, TALL]
+    download_mod.fetch_playlist(
+        "PL2", config, library_root=layout.root, upgrade=True, max_height=1080
+    )
+
+    assert [p.name for p in owner_audio.iterdir()] == ["251-1.webm"]
+    assert not referrer_audio.exists()
+    owner, referrer = _meta(layout, "PL1", "vidS"), _meta(layout, "PL2", "vidS")
+    assert owner["files"]["media"] == referrer["files"]["media"]
+    for pid, meta in (("PL1", owner), ("PL2", referrer)):
+        vdir = layout.video_meta_dir(pid, "vidS")
+        files = [t["file"] for t in meta["audio_tracks"] if t.get("file")]
+        assert files == ["audio/251-1.webm"]
+        assert (_audio_home(layout, vdir, meta) / files[0]).is_file()

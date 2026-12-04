@@ -4,12 +4,13 @@ library is reused instead of downloaded again."""
 from __future__ import annotations
 
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 from ytop.layout import LibraryLayout
 from ytop.publish import iter_video_metas
-from ytop.yt.metadata import find_media, read_json
+from ytop.yt.metadata import find_media, read_json, write_json
 
 _TIER = re.compile(r"^(\d+)p$")
 
@@ -114,3 +115,29 @@ def below_choice(copy: SharedCopy, policy: str | None, preserve_audio: bool) -> 
     if preserve_audio and not copy.owner_preserve_audio:
         reasons.append("standard audio")
     return ", ".join(reasons) or None
+
+
+def copy_video_meta(
+    source_dir: Path,
+    dest_dir: Path,
+    *,
+    playlist_id: str,
+    playlist_title: str,
+    index: int,
+    share_audio: bool = True,
+) -> dict:
+    """Copy a video's meta folder and point its playlist at the destination.
+
+    Partial files are skipped; with share_audio the alternate audio folder is
+    skipped too (a reference uses the owner's). files.media is left as copied.
+    """
+    skip = ["*.part", "*.tmp"] + (["audio"] if share_audio else [])
+    shutil.copytree(source_dir, dest_dir, ignore=shutil.ignore_patterns(*skip))
+    meta = read_json(dest_dir / "meta.json") or {}
+    meta["playlist"] = {
+        "id": playlist_id,
+        "title": playlist_title,
+        "index": index,
+    }
+    write_json(dest_dir / "meta.json", meta)
+    return meta

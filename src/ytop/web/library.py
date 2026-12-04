@@ -62,6 +62,7 @@ from ..yt.metadata import (
     remove_media,
     write_json,
 )
+from ..yt.shared import copy_video_meta
 from .render import (
     description_html,
     format_date,
@@ -1650,21 +1651,22 @@ class Library:
                 continue
             seen.add(video_id)
             dest_dir = staging / "videos" / safe_id(video_id)
+            index = len(entries) + 1
             # A reference shares the owner's alternate audio (see
             # _audio_home); a copy takes its own.
-            skip = ["*.part", "*.tmp"] if copying else ["*.part", "*.tmp", "audio"]
-            shutil.copytree(
-                source_dir, dest_dir, ignore=shutil.ignore_patterns(*skip),
+            meta = copy_video_meta(
+                source_dir, dest_dir,
+                playlist_id=playlist_id, playlist_title=clean_title,
+                index=index, share_audio=not copying,
             )
-            if copying and not (dest_dir / "audio").exists():
-                home = _audio_home(
-                    source_ref.layout, source_dir,
-                    read_json(source_dir / "meta.json") or {},
-                )
-                if (home / "audio").is_dir():
-                    shutil.copytree(home / "audio", dest_dir / "audio")
-            meta = read_json(dest_dir / "meta.json") or {}
             if copying:
+                if not (dest_dir / "audio").exists():
+                    home = _audio_home(
+                        source_ref.layout, source_dir,
+                        read_json(source_dir / "meta.json") or {},
+                    )
+                    if (home / "audio").is_dir():
+                        shutil.copytree(home / "audio", dest_dir / "audio")
                 source_media = copied.get((source_playlist, video_id))
                 files = meta.get("files")
                 if not isinstance(files, dict):
@@ -1672,13 +1674,7 @@ class Library:
                 files["media"] = None
                 if source_media is not None:
                     imports.append((video_id, source_media))
-            index = len(entries) + 1
-            meta["playlist"] = {
-                "id": playlist_id,
-                "title": clean_title,
-                "index": index,
-            }
-            write_json(dest_dir / "meta.json", meta)
+                write_json(dest_dir / "meta.json", meta)
             if not channel:
                 channel = str(meta.get("channel") or "")
             media = (

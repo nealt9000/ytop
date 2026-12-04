@@ -9,7 +9,7 @@ import pytest
 from factories import add_playlist, make_library
 from ytop.layout import LibraryLayout
 from ytop.yt.metadata import read_json, write_json
-from ytop.yt.shared import MediaIndex, SharedCopy, below_choice
+from ytop.yt.shared import MediaIndex, SharedCopy, below_choice, copy_video_meta
 
 PL1 = "PLINDEX0000000000000000000000001"
 PL2 = "PLINDEX0000000000000000000000002"
@@ -99,3 +99,20 @@ def test_below_choice_rules(copy, policy, preserve, expected):
 def test_below_choice_unknown_height():
     assert below_choice(_copy(None), "720p", False) == "unknown height"
     assert below_choice(_copy(None, "1080p"), "native", False) == "unknown height"
+
+
+def test_copy_video_meta_keeps_ref_and_sets_playlist(layout: LibraryLayout, tmp_path):
+    source = layout.video_meta_dir(PL1, "vidS")
+    (source / "audio").mkdir()
+    (source / "audio" / "x.m4a").write_bytes(b"a")
+    (source / "junk.part").write_bytes(b"p")
+    before = read_json(source / "meta.json")["files"]["media"]
+    dest = tmp_path / "dest"
+    meta = copy_video_meta(
+        source, dest, playlist_id=PL2, playlist_title="Second", index=3,
+    )
+    assert meta["files"]["media"] == before
+    assert meta["playlist"] == {"id": PL2, "title": "Second", "index": 3}
+    assert read_json(dest / "meta.json") == meta
+    assert not (dest / "audio").exists()
+    assert not (dest / "junk.part").exists()

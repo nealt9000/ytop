@@ -255,7 +255,9 @@ video from the playlist is an explicit local action.
 shared video is stored once (there are no hard links): the playlist that owns
 the file keeps it in the folder view and the local playlist references it, so
 creating one costs no extra media bytes. Removing the owning playlist hands the
-file to a referencing playlist instead of deleting it.
+file to a referencing playlist instead of deleting it. The same applies to a
+playlist added from YouTube: a video already stored in any playlist is
+referenced, not downloaded again.
 
 `kind: "ungrouped"` is the single playlist with id `un-grouped`. It is created on
 demand and holds single videos added without a destination. It behaves like any
@@ -464,6 +466,25 @@ refreshes while probing and then shows:
   the playlist listing). **Also refresh the N videos already downloaded**
   re-reads them during the download (descriptions, thumbnails, extra audio,
   missing transcripts);
+- a video that is already anywhere in this library (any playlist; other
+  libraries are never consulted) is shown as “already on the stick · in
+  <playlist>”, left out of the size estimates and referenced rather than read or
+  downloaded again. A video that another job is still downloading shows “being
+  downloaded by another job”. The header then counts all three kinds, e.g.
+  “12 videos (9 new, 1 already downloaded, 2 already on the stick)”. When a
+  shared video is below the quality or audio choice, a **Keep / Upgrade**
+  notice offers to replace the shared file (Keep is preselected). Upgrading
+  replaces the one shared file, so every playlist that references it gets the
+  new copy, and the notice says so. An audio-only upgrade never lowers the
+  stored height: with nothing at least that tall on offer, the file is kept.
+  With the refresh tick on, a **Skip / Refresh all** notice covers the shared
+  ones (Skip is preselected). Refresh and Skip never download media: refresh
+  re-reads details only, and a skipped shared video is still referenced using
+  its stored details;
+- an upgrade job reads only the videos stored below its height. When some of
+  those are also in other playlists, a line says so (“N of these are also in
+  other playlists (...); they get the upgrade too.”); shared files already at
+  the height are not read and not counted;
 - a policy choice (**Efficient** or **Native**), an optional **Keep
   high-quality audio** tick for music playlists, then **Download playlist**.
 
@@ -738,6 +759,15 @@ Against the real GEB library:
 - Local playlists (`/playlist/new`) reference media; a shared video is stored
   once and appears in the folder view only under the playlist that owns it.
   Removing the owner hands the file to a referencing playlist.
+- Cross-playlist reuse: an upgrade replaces the shared file in place for every
+  playlist. The swap is journalled in `.ytopreplace-<id>.json` in the metadata
+  root, beside the move journals, and repaired on the next start and before
+  every later move or publish batch (if the new file exists the references are repointed and the old file removed; otherwise
+  the journal is dropped). An older ytop ignores the journal; at worst it leaves
+  two copies, never a missing file.
+- The per-video claim that stops two jobs downloading the same video only
+  coordinates jobs within one ytop process. Two ytop processes on the same
+  library can still both download it.
 - Transcript search is keyed by `(playlist_id, video_id)`. A local playlist
   keeps its own rows, and removing one playlist leaves the other
   searchable without a manual reindex.

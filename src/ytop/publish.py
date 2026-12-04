@@ -28,12 +28,12 @@ import os
 import shutil
 import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from ytop.fsnames import plan_names, safe_name
-from ytop.layout import UNGROUPED_FOLDER, UNGROUPED_ID, LibraryLayout
+from ytop.layout import UNGROUPED_FOLDER, UNGROUPED_ID, LibraryLayout, safe_id
 from ytop.transcripts.store import read_transcript, segments_from_doc
 from ytop.yt.metadata import (
     fsync_dir,
@@ -53,6 +53,9 @@ TMP_PREFIX = ".ytoprename-"
 PUBLISH_PREFIX = ".ytoppublish-"
 # A playlist move's journal (``web.fsops``): ``<meta_root>/.ytopmove-<job>.json``.
 MOVE_JOURNAL_GLOB = ".ytopmove-*.json"
+# A shared file's replacement (``replace_shared_media``):
+# ``<meta_root>/.ytopreplace-<id>.json``.
+REPLACE_JOURNAL_PREFIX = ".ytopreplace-"
 
 
 # Parallel download workers publish and sync concurrently; two rename batches
@@ -93,10 +96,21 @@ def _iter_playlists(layout: LibraryLayout) -> Iterator[tuple[Path, dict]]:
             yield path, doc
 
 
-def iter_video_metas(layout: LibraryLayout) -> Iterator[tuple[str, str, Path, dict]]:
-    """Yield ``(playlist_id, video_id, meta.json path, meta)`` for the library."""
+def iter_video_metas(
+    layout: LibraryLayout, video_ids: Iterable[str] | None = None
+) -> Iterator[tuple[str, str, Path, dict]]:
+    """Yield ``(playlist_id, video_id, meta.json path, meta)`` for the library,
+    or only for ``video_ids`` (their folders alone are read)."""
     if not layout.meta_root.is_dir():
         return
+    wanted: list[str] | None = None
+    if video_ids is not None:
+        wanted = []
+        for video_id in dict.fromkeys(video_ids):
+            try:
+                wanted.append(safe_id(video_id))
+            except ValueError:
+                continue
     for playlist_dir in sorted(layout.meta_root.iterdir()):
         if not playlist_dir.is_dir() or playlist_dir.name.startswith("."):
             continue
@@ -105,7 +119,11 @@ def iter_video_metas(layout: LibraryLayout) -> Iterator[tuple[str, str, Path, di
         videos_dir = playlist_dir / "videos"
         if not videos_dir.is_dir():
             continue
-        for video_dir in sorted(videos_dir.iterdir()):
+        video_dirs = (
+            sorted(videos_dir.iterdir()) if wanted is None
+            else [videos_dir / name for name in wanted]
+        )
+        for video_dir in video_dirs:
             path = video_dir / META_FILE
             meta = read_json(path)
             if meta is None:
@@ -178,10 +196,12 @@ def _map_ref(ref: str, mapping: dict[str, str]) -> str:
     return ref
 
 
-def _rewrite_refs(layout: LibraryLayout, mapping: dict[str, str]) -> None:
-    """Apply a media-relative path mapping to every ref in the library."""
+def _rewrite_refs(layout: LibraryLayout, mapping: dict[str, str]) -> list[Path]:
+    """Apply a media-relative path mapping to every ref in the library;
+    returns the ``meta.json`` files whose ref changed."""
+    rewritten: list[Path] = []
     if not mapping:
-        return
+        return rewritten
     for _, _, path, meta in iter_video_metas(layout):
         files = meta.get("files")
         if not isinstance(files, dict):
@@ -192,6 +212,7 @@ def _rewrite_refs(layout: LibraryLayout, mapping: dict[str, str]) -> None:
             if new != ref:
                 files["media"] = new
                 write_json(path, meta)
+                rewritten.append(path)
     for path, doc in _iter_playlists(layout):
         folder = doc.get("folder")
         if isinstance(folder, str) and folder:
@@ -199,6 +220,7 @@ def _rewrite_refs(layout: LibraryLayout, mapping: dict[str, str]) -> None:
             if new != folder:
                 doc["folder"] = new
                 write_json(path, doc)
+    return rewritten
 
 
 def _fsync_dirs(dirs: set[Path]) -> None:
@@ -380,13 +402,26 @@ def _hop_needed(layout: LibraryLayout, ops: list[tuple[Path, Path]]):
 
 
 def _finish_pending(layout: LibraryLayout) -> int:
+    """Finish interrupted shared-file replacements, then a pending rename
+    batch; returns how many of either were completed.
+
+    Every batch runs this first: a replacement left pending would otherwise
+    free its ``old`` name for a later rename, and finishing it after that
+    would repoint and delete the video that took the name."""
+    done = _finish_replacements(layout)
     doc = read_json_document(layout.rename_journal)
     if doc.data is None:
         # Keep an unreadable journal for the owner instead of letting the
         # next batch overwrite it.
         quarantine_document(layout.rename_journal, doc)
-        return 0
-    return _finish_journal(layout, doc.data)
+        return done
+    return done + _finish_journal(layout, doc.data)
+
+
+def _media_ref(meta: dict) -> str | None:
+    files = meta.get("files")
+    ref = files.get("media") if isinstance(files, dict) else None
+    return ref if isinstance(ref, str) and ref else None
 
 
 def _referenced_media(
@@ -396,11 +431,19 @@ def _referenced_media(
     for playlist_id, video_id, _, meta in iter_video_metas(layout):
         if (playlist_id, video_id) == exclude:
             continue
-        files = meta.get("files")
-        ref = files.get("media") if isinstance(files, dict) else None
-        if isinstance(ref, str) and ref:
+        ref = _media_ref(meta)
+        if ref is not None:
             refs.add(ref)
     return refs
+
+
+def folder_owner(layout: LibraryLayout, relative: str) -> str | None:
+    """The playlist whose media folder holds ``relative``, if any."""
+    folder = relative.split("/", 1)[0]
+    for path, doc in _iter_playlists(layout):
+        if doc.get("folder") == folder:
+            return str(doc.get("id") or path.parent.name)
+    return None
 
 
 def _move_journal_media(layout: LibraryLayout) -> set[str]:
@@ -468,8 +511,10 @@ def _sweep_publish_orphans(layout: LibraryLayout) -> None:
 def recover_rename_journal(layout: LibraryLayout) -> int:
     """Complete any pending rename batch; returns the renames completed.
 
-    Also moves orphaned ``.ytoppublish-*`` files aside. Call it at startup,
-    not while downloads may be publishing.
+    Interrupted shared-file replacements are finished first, so the new file
+    is referenced before the sweep looks at it; then orphaned
+    ``.ytoppublish-*`` files are moved aside. Call it at startup, not while
+    downloads may be publishing.
     """
     done = _finish_pending(layout)
     _sweep_publish_orphans(layout)
@@ -610,9 +655,16 @@ def sync_playlist_files(layout: LibraryLayout, playlist_id: str) -> SyncReport:
 
 @_serialised
 def publish_download(
-    layout: LibraryLayout, playlist_id: str, video_id: str, staged: Path
+    layout: LibraryLayout,
+    playlist_id: str,
+    video_id: str,
+    staged: Path,
+    *,
+    repointed: list[Path] | None = None,
 ) -> Path:
-    """Move a finished download into its playlist folder and name it."""
+    """Move a finished download into its playlist folder and name it.  When
+    it replaced a shared file, the ``meta.json`` files pointed at the new one
+    are added to ``repointed``."""
     _finish_pending(layout)
     playlist_path = layout.playlist_meta_dir(playlist_id) / PLAYLIST_FILE
     doc = read_json(playlist_path)
@@ -621,11 +673,20 @@ def publish_download(
     folder = playlist_folder(layout, doc)
     folder.mkdir(parents=True, exist_ok=True)
     staged = Path(staged)
-    temp = folder / f"{PUBLISH_PREFIX}{uuid.uuid4().hex[:8]}{staged.suffix}"
-    shutil.move(staged, temp)
 
     meta_path = layout.video_meta_dir(playlist_id, video_id) / META_FILE
     meta = read_json(meta_path) or {"id": video_id}
+    current = _media_ref(meta)
+    if current is not None and current in _referenced_media(
+        layout, exclude=(playlist_id, video_id)
+    ):
+        # Other playlists use this file: replace it for all of them rather
+        # than fork a second copy.
+        owner = folder_owner(layout, current) or playlist_id
+        return replace_shared_media(layout, owner, current, staged, repointed=repointed)
+
+    temp = folder / f"{PUBLISH_PREFIX}{uuid.uuid4().hex[:8]}{staged.suffix}"
+    shutil.move(staged, temp)
     previous = _owned_media(layout, layout.relative_media(folder), meta)
     files = meta.get("files")
     if not isinstance(files, dict):
@@ -634,12 +695,11 @@ def publish_download(
     write_json(meta_path, meta)
 
     if previous is not None and previous != temp:
-        others = _referenced_media(layout, exclude=(playlist_id, video_id))
-        if layout.relative_media(previous) not in others:
-            # The replaced download; it would otherwise block the new name.
-            for srt, _ in _srt_siblings(previous):
-                srt.unlink(missing_ok=True)
-            previous.unlink(missing_ok=True)
+        # The replaced download (no other playlist uses it); it would
+        # otherwise block the new name.
+        for srt, _ in _srt_siblings(previous):
+            srt.unlink(missing_ok=True)
+        previous.unlink(missing_ok=True)
 
     report = sync_playlist_files(layout, playlist_id)
     for error in report.errors:
@@ -647,6 +707,124 @@ def publish_download(
     final_files = (read_json(meta_path) or {}).get("files")
     final = final_files.get("media") if isinstance(final_files, dict) else None
     return layout.media_root / final if final else temp
+
+
+# --- shared files ------------------------------------------------------------
+
+
+def _complete_replacement(
+    layout: LibraryLayout, journal: Path, owner_id: str, old: str, new: str
+) -> list[Path]:
+    """Point every ref at ``new``, remove ``old`` and its ``.srt`` files, drop
+    the journal and give ``new`` its name in the owner's folder.  Each step
+    is idempotent, so recovery can run it again from the top.  Returns the
+    ``meta.json`` files repointed from ``old``."""
+    repointed = _rewrite_refs(layout, {old: new})
+    old_path = layout.media_root / old
+    if old_path.parent.is_dir():
+        for srt, _ in _srt_siblings(old_path):
+            srt.unlink(missing_ok=True)
+        old_path.unlink(missing_ok=True)
+        fsync_dir(old_path.parent)
+    journal.unlink(missing_ok=True)
+    report = sync_playlist_files(layout, owner_id)
+    for error in report.errors:
+        log.warning("replace %s: %s", old, error)
+    return repointed
+
+
+def _same_device(a: Path, b: Path) -> bool:
+    return a.stat().st_dev == b.stat().st_dev
+
+
+@_serialised
+def replace_shared_media(
+    layout: LibraryLayout,
+    owner_id: str,
+    old_relative: str,
+    staged: Path,
+    *,
+    repointed: list[Path] | None = None,
+) -> Path:
+    """Replace a media file other playlists also reference with ``staged``.
+
+    The new file goes into the owner's folder and every ref to
+    ``old_relative`` (in any playlist; the extension may change) is pointed
+    at it before the old file and its subtitles are removed.  A journal,
+    ``<meta_root>/.ytopreplace-<id>.json``, lets ``recover_rename_journal``
+    finish the job after an unplugged stick: renames alone cannot repoint
+    refs to a file under a different name.  Returns the final media path;
+    the ``meta.json`` files repointed are added to ``repointed``.
+    """
+    _finish_pending(layout)
+    playlist_path = layout.playlist_meta_dir(owner_id) / PLAYLIST_FILE
+    doc = read_json(playlist_path)
+    if doc is None:
+        raise FileNotFoundError(playlist_path)
+    folder = playlist_folder(layout, doc)
+    folder.mkdir(parents=True, exist_ok=True)
+    staged = Path(staged)
+    token = uuid.uuid4().hex[:8]
+    new = folder / f"{PUBLISH_PREFIX}{token}{staged.suffix}"
+    if not _same_device(staged, folder):
+        # A move across drives is a copy: land it under a scratch name first,
+        # so the journalled name only ever holds a complete file.
+        landing = folder / f"{PUBLISH_PREFIX}{token}.part"
+        shutil.move(staged, landing)
+        staged = landing
+    journal = layout.meta_root / f"{REPLACE_JOURNAL_PREFIX}{token}.json"
+    write_json(journal, {
+        "owner": owner_id,
+        "old": old_relative,
+        "new": layout.relative_media(new),
+    })
+    os.replace(staged, new)
+    # The file must be on disk before any ref points at it.
+    fsync_dir(folder)
+    changed = _complete_replacement(
+        layout, journal, owner_id, old_relative, layout.relative_media(new)
+    )
+    if repointed is not None:
+        repointed.extend(changed)
+    for meta_path in changed:
+        ref = _media_ref(read_json(meta_path) or {})
+        if ref is not None:
+            return layout.media_root / ref
+    return new
+
+
+def _finish_replacements(layout: LibraryLayout) -> int:
+    """Finish shared-file replacements an unplugged stick interrupted;
+    returns how many were finished.  One whose new file never landed is
+    dropped: the old file and its refs were not touched yet.  Runs from
+    ``_finish_pending``, so the owner sync below re-enters it; each journal
+    is gone before that sync, so the nested call only sees the others."""
+    try:
+        journals = sorted(layout.meta_root.glob(f"{REPLACE_JOURNAL_PREFIX}*.json"))
+    except OSError:
+        return 0
+    done = 0
+    for journal in journals:
+        doc = read_json_document(journal)
+        if doc.status == "missing":
+            continue  # finished by the owner sync of an earlier journal
+        if doc.data is None:
+            quarantine_document(journal, doc)
+            continue
+        owner, old, new = (doc.data.get(key) for key in ("owner", "old", "new"))
+        if not (
+            isinstance(owner, str) and owner
+            and _safe_relative(old) and _safe_relative(new) and old != new
+        ):
+            log.warning("ignoring invalid replace journal %s", journal)
+            journal.unlink(missing_ok=True)
+            continue
+        if not os.path.lexists(layout.media_root / new):
+            journal.unlink(missing_ok=True)
+            continue
+        _complete_replacement(layout, journal, owner, old, new)
+        done += 1
+    return done
 
 
 @_serialised

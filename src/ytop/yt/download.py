@@ -7,6 +7,7 @@ its readable name in ``YTOP Library/<folder>/`` and the partial dir removed.
 
 from __future__ import annotations
 
+import os
 import shutil
 import threading
 import time
@@ -22,7 +23,7 @@ from ..config import Config
 from ..fsinfo import fits_on
 from ..index import refresh_video_quietly
 from ..layout import LibraryLayout, read_library
-from ..publish import PUBLISH_LOCK, playlist_folder, publish_download
+from ..publish import PUBLISH_LOCK, folder_owner, playlist_folder, publish_download
 from ..toolchain import ffmpeg_path
 from ..transcripts.fetch import (
     TranscriptResult,
@@ -67,6 +68,17 @@ from .probe import (
 )
 from .proxies import covering_countries, redact, using_proxy
 from .rawinfo import trim_raw_info
+from .shared import (
+    annotate,
+    below_choice,
+    bump,
+    cached_index,
+    claim,
+    copy_video_meta,
+    fresh_index,
+    own_media,
+    touched_since,
+)
 from .signin import using_signin
 
 
@@ -221,6 +233,7 @@ def _download_media(
     cancel: Callable[[], bool] | None = None,
     preserve_audio: bool = False,
     max_height: int | None = None,
+    repointed: list[Path] | None = None,
 ) -> tuple[Path, str]:
     video_dir = video_directory(layout, playlist_id, item.id)
     if not force:
@@ -291,7 +304,8 @@ def _download_media(
     staged = _staged_media(partial)
     if staged is None:
         raise RuntimeError("yt-dlp reported success but produced no media file")
-    media = publish_download(layout, playlist_id, item.id, staged)
+    media = publish_download(layout, playlist_id, item.id, staged, repointed=repointed)
+    bump(layout.root, item.id)
     shutil.rmtree(partial, ignore_errors=True)
     return media, "downloaded"
 
@@ -439,6 +453,19 @@ def _audio_track_rows(
     return rows
 
 
+def _tracks_on_disk(meta: dict, audio_home: Path) -> list[dict]:
+    """``meta``'s audio track rows whose file (if any) is still in
+    ``audio_home``: a row is never kept for a track that was removed."""
+    rows = meta.get("audio_tracks")
+    if not isinstance(rows, list):
+        return []
+    return [
+        row for row in rows
+        if isinstance(row, dict)
+        and (not row.get("file") or (audio_home / str(row["file"])).is_file())
+    ]
+
+
 def _entry(
     item: ProbedItem,
     *,
@@ -457,6 +484,82 @@ def _entry(
     }
 
 
+def _listed_title(item: ProbedItem) -> str | None:
+    """The title the playlist listing gave, unless it is a placeholder: the
+    listing names unavailable videos "[Private video]", "[Deleted video]"."""
+    listed = (item.title or "").strip()
+    if not listed or (listed.startswith("[") and listed.endswith("]")):
+        return None
+    return listed
+
+
+def _write_reference(
+    item: ProbedItem,
+    playlist: dict,
+    layout: LibraryLayout,
+    vdir: Path,
+) -> Path | None:
+    """Give this playlist an entry for ``item.shared_from``'s file: the
+    source's details with this playlist's place in them, and the listing's
+    title.  Returns the media, or None (nothing written) if the file went
+    away meanwhile."""
+    copy = item.shared_from
+    assert copy is not None
+    playlist_id = str(playlist.get("id") or "")
+    with PUBLISH_LOCK:
+        if find_media(layout, copy.source_dir) is None:
+            return None
+        shutil.rmtree(vdir, ignore_errors=True)  # a meta left without media
+        meta = copy_video_meta(
+            copy.source_dir, vdir,
+            playlist_id=playlist_id,
+            playlist_title=str(playlist.get("title") or playlist_id),
+            index=item.index,
+        )
+        listed = _listed_title(item)
+        if listed is not None and meta.get("title") != listed:
+            meta["title"] = listed
+            write_json(vdir / "meta.json", meta)
+        media = find_media(layout, vdir)
+        if media is None:
+            shutil.rmtree(vdir, ignore_errors=True)
+            return None
+    bump(layout.root, item.id)
+    refresh_video_quietly(layout, playlist_id, item.id)
+    return media
+
+
+def _reference_shared(
+    item: ProbedItem,
+    playlist: dict,
+    layout: LibraryLayout,
+    lock: threading.Lock,
+    *,
+    keep: bool,
+    quiet: bool,
+) -> tuple[ItemResult, dict] | None:
+    """For a video whose media is only in other playlists, write this
+    playlist's reference to it; with ``keep`` that is the item's result.
+    None when there is nothing to reference or more is to be done (a
+    refresh, an upgrade).  A source gone since the index was built is
+    looked up once more in a fresh index, then fetched as usual."""
+    playlist_id = str(playlist.get("id") or "")
+    if item.shared_from is None or own_media(layout, playlist_id, item.id) is not None:
+        return None
+    vdir = video_directory(layout, playlist_id, item.id)
+    media = _write_reference(item, playlist, layout, vdir)
+    if media is None:
+        annotate([item], fresh_index(layout)[1], layout, playlist_id)
+        if item.shared_from is not None:
+            media = _write_reference(item, playlist, layout, vdir)
+        if media is None:
+            item.shared_from = None  # gone since the review: fetch it
+            return None
+    if not keep:
+        return None
+    return _keep_existing(item, layout, playlist_id, vdir, media, lock, quiet=quiet)
+
+
 def _keep_existing(
     item: ProbedItem,
     layout: LibraryLayout,
@@ -470,8 +573,7 @@ def _keep_existing(
     """A video already in the library, not re-read from YouTube: keep its
     stored details, taking only a changed title from the playlist listing."""
     listed = (item.title or "").strip()
-    # The listing names unavailable videos "[Private video]", "[Deleted video]".
-    real_title = bool(listed) and not (listed.startswith("[") and listed.endswith("]"))
+    real_title = _listed_title(item) is not None
     stored = read_json(vdir / "meta.json")
     if real_title and stored is not None and stored.get("title") != listed:
         with PUBLISH_LOCK:
@@ -504,19 +606,56 @@ def _process_item(
     config: Config,
     force: bool,
     lock: threading.Lock,
+    *,
+    refresh_shared: bool = True,
+    annotated_at: int | None = None,
     **kwargs,
 ) -> tuple[ItemResult, dict]:
     """Process one item; a video read through a proxy or the age-gate sign-in
     is fetched through it too, because YouTube's stream URLs are bound to the
     IP and session that read them.  Only ``config.age_gate_browser`` is ever
-    used for the sign-in, never the session browser."""
-    if item.existing:
-        kept = _keep_or_reread_existing(item, playlist, layout, config, force, lock, **kwargs)
+    used for the sign-in, never the session browser.
+
+    A video whose media is in another playlist of the library
+    (``item.shared_from``) gets a reference to that file instead of a
+    download.  The video id is held for the whole step, so two jobs never
+    fetch it at once.  The item is looked up again (in a cached index that
+    re-reads only the videos touched since it was made) when it waited, when
+    its video was published or referenced since it was annotated at
+    ``annotated_at``, and just before fetching media, so a copy that arrived
+    meanwhile is referenced instead.
+    ``refresh_shared=False`` keeps the stored details of shared files on a
+    refresh (``refresh_existing``)."""
+    playlist_id = str(playlist.get("id") or "")
+    quiet = bool(kwargs.get("quiet"))
+    with claim(layout.root, item.id, cancel=kwargs.get("cancel")) as waited:
+        if (waited or item.queued_elsewhere or annotated_at is None
+                or touched_since(layout.root, item.id, annotated_at)):
+            annotate([item], cached_index(layout)[1], layout, playlist_id)
+        refresh = bool(kwargs.get("refresh_existing")) and (
+            refresh_shared or not item.also_in
+        )
+        kwargs["refresh_existing"] = refresh
+        keep = not (force or kwargs.get("upgrade") or item.upgrade_shared or refresh)
+        kept = _reference_shared(item, playlist, layout, lock, keep=keep, quiet=quiet)
         if kept is not None:
             return kept
-    browser = config.age_gate_browser if item.signed_in and config.age_gate_browser else None
-    with using_proxy(item.proxy), using_signin(browser):
-        return _process_item_body(item, playlist, layout, config, force, lock, **kwargs)
+        if item.existing:
+            kept = _keep_or_reread_existing(item, playlist, layout, config, force, lock,
+                                            **kwargs)
+            if kept is not None:
+                return kept
+        if not force and item.shared_from is None and (
+            own_media(layout, playlist_id, item.id) is None
+        ):
+            # About to fetch media: a last look for a copy that arrived.
+            annotate([item], cached_index(layout)[1], layout, playlist_id)
+            kept = _reference_shared(item, playlist, layout, lock, keep=keep, quiet=quiet)
+            if kept is not None:
+                return kept
+        browser = config.age_gate_browser if item.signed_in and config.age_gate_browser else None
+        with using_proxy(item.proxy), using_signin(browser):
+            return _process_item_body(item, playlist, layout, config, force, lock, **kwargs)
 
 
 def _keep_or_reread_existing(
@@ -535,14 +674,14 @@ def _keep_or_reread_existing(
     **_ignored,
 ) -> tuple[ItemResult, dict] | None:
     """A video already downloaded: its kept result, or None after reading it
-    now (a refresh, a forced download, or media gone since the review), as a
-    full analysis would have: through the proxy or sign-in it needs, which
-    ``item`` then records for the download.  A failed read is recorded on
-    ``item`` the way the probe records one."""
+    now (a refresh, a shared-copy upgrade, a forced download, or media gone
+    since the review), as a full analysis would have: through the proxy or
+    sign-in it needs, which ``item`` then records for the download.  A failed
+    read is recorded on ``item`` the way the probe records one."""
     playlist_id = str(playlist.get("id") or "")
     vdir = video_directory(layout, playlist_id, item.id)
     media = None if force else find_media(layout, vdir)
-    if media is not None and not refresh_existing:
+    if media is not None and not (refresh_existing or item.upgrade_shared):
         return _keep_existing(item, layout, playlist_id, vdir, media, lock, quiet=quiet)
     if cancel is not None and cancel():
         raise JobCancelled("cancelled by the user")
@@ -559,6 +698,126 @@ def _keep_or_reread_existing(
         record_failure(item, exc)
     item.existing = False
     return None
+
+
+def _shared_upgrade_wanted(
+    item: ProbedItem, vdir: Path, preserve_audio: bool, audio_language: str
+) -> bool:
+    """Whether YouTube now offers more than the shared file on disk: a taller
+    video, or the high-quality audio the stored copy was made without.  An
+    audio upgrade never lowers the stored height: a selection below it is
+    made again at the stored height (``item.selection`` then holds it), and
+    with nothing that tall on offer the file is kept."""
+    assert item.selection is not None
+    fmt = (read_json(vdir / "meta.json") or {}).get("format") or {}
+    stored = fmt.get("height") if isinstance(fmt.get("height"), int) else None
+    offered = item.selection.video.get("height") or 0
+    if offered > (stored or 0):
+        return True
+    copy = item.shared_from
+    if not (preserve_audio and copy is not None and not copy.owner_preserve_audio):
+        return False
+    selection = item.selection
+    if stored is not None and offered < stored:
+        try:
+            selection = select_format(item.info or {}, audio_language, stored,
+                                      preserve_audio=True)
+        except Exception:  # noqa: BLE001 - nothing usable: keep the file
+            return False
+        if (selection.video.get("height") or 0) < stored:
+            return False
+    audio = selection.audio
+    if audio is None or str(fmt.get("audio_id") or "") == str(audio.get("format_id")):
+        return False
+    item.selection = selection
+    return True
+
+
+def _share_details(
+    meta: dict, paths: list[Path], keys: tuple[str, ...]
+) -> list[tuple[str, str]]:
+    """Copy ``keys`` of ``meta`` (``format``, ``audio_tracks``: they describe
+    the media file, not the entry) into each of ``paths`` that references the
+    same file.  Each entry's own details (title, description, thumbnail,
+    playlist place) stay.  The caller holds ``PUBLISH_LOCK``.  Returns the
+    ``(playlist id, video id)`` of the entries changed."""
+    ref = (meta.get("files") or {}).get("media")
+    if not ref:
+        return []
+    shared = {key: meta[key] for key in keys if key in meta}
+    changed: list[tuple[str, str]] = []
+    for path in dict.fromkeys(paths):
+        other = read_json(path)
+        if other is None:
+            continue
+        files = other.get("files")
+        if not isinstance(files, dict) or files.get("media") != ref:
+            continue
+        if all(other.get(key) == value for key, value in shared.items()):
+            continue  # this entry, or one already up to date
+        other.update(shared)
+        write_json(path, other)
+        place = other.get("playlist")
+        pid = place.get("id") if isinstance(place, dict) else None
+        changed.append((str(pid or path.parents[2].name),
+                        str(other.get("id") or path.parent.name)))
+    return changed
+
+
+def _sharer_metas(layout: LibraryLayout, video_id: str) -> list[Path]:
+    """The ``meta.json`` of every playlist entry for ``video_id`` the media
+    index knows (cached, so usually no scan)."""
+    copy = cached_index(layout)[1].find(video_id)
+    if copy is None:
+        return []
+    paths: list[Path] = []
+    for pid, _ in copy.playlists:
+        try:
+            paths.append(layout.video_meta_dir(pid, video_id) / "meta.json")
+        except ValueError:
+            continue
+    return paths
+
+
+def _alternate_audio_home(
+    layout: LibraryLayout, playlist_id: str, video_id: str, vdir: Path, media: Path
+) -> Path:
+    """The video dir whose ``audio/`` holds ``media``'s alternate audio: the
+    owner's (the playlist whose folder holds the file), so a shared file has
+    one set that every entry finds through its ref; ``vdir`` otherwise.  The
+    caller holds ``PUBLISH_LOCK``."""
+    ref = layout.relative_media(media)
+    owner = folder_owner(layout, ref)
+    if owner is None or owner == playlist_id:
+        return vdir
+    try:
+        home = layout.video_meta_dir(owner, video_id)
+    except ValueError:
+        return vdir
+    files = (read_json(home / "meta.json") or {}).get("files")
+    if not isinstance(files, dict) or files.get("media") != ref:
+        return vdir
+    return home
+
+
+def _gather_audio(vdir: Path, home: Path) -> None:
+    """Leave alternate audio only in ``home``: each track in an ``audio/`` of
+    this entry's own moves there, unless ``home`` has that track already
+    (tracks are named by format id), and the emptied folder goes.  The
+    caller holds ``PUBLISH_LOCK``."""
+    mine = vdir / "audio"
+    if home == vdir or not mine.is_dir():
+        return
+    theirs = home / "audio"
+    theirs.mkdir(parents=True, exist_ok=True)
+    for path in mine.iterdir():
+        if not path.is_file() or path.suffix in (".part", ".tmp"):
+            continue
+        if (theirs / path.name).exists():
+            path.unlink(missing_ok=True)  # the same track
+        else:
+            os.replace(path, theirs / path.name)
+    shutil.rmtree(mine, ignore_errors=True)  # partial files only
 
 
 def _process_item_body(
@@ -590,6 +849,16 @@ def _process_item_body(
                 return _keep_existing(item, layout, playlist_id, vdir, media, lock,
                                       quiet=quiet)
             # Taller than what is on disk: replace this video's media only.
+            force = True
+    elif (item.upgrade_shared and not force and not item.error
+          and item.selection is not None):
+        media = find_media(layout, vdir)
+        if media is not None:
+            if not _shared_upgrade_wanted(item, vdir, preserve_audio,
+                                          config.audio_language):
+                return _keep_existing(item, layout, playlist_id, vdir, media, lock,
+                                      quiet=quiet)
+            # Replaces the one shared file, for every playlist using it.
             force = True
     if item.error or item.info is None or item.selection is None:
         media = find_media(layout, vdir)
@@ -636,11 +905,13 @@ def _process_item_body(
     status = "skipped"
     error: str | None = None
     error_kind: str | None = None
+    repointed: list[Path] = []
     try:
         media, status = _download_media(
             item, layout, playlist_id, config, force, lock,
             quiet=quiet, progress=progress, cancel=cancel,
             preserve_audio=preserve_audio, max_height=max_height,
+            repointed=repointed,
         )
     except JobCancelled:
         raise
@@ -658,10 +929,19 @@ def _process_item_body(
         and str((existing_meta.get("format") or {}).get("audio_id"))
         != str(item.selection.audio.get("format_id"))
     )
+    audio_home = vdir
+    if media is not None:
+        with PUBLISH_LOCK:
+            current = find_media(layout, vdir)
+            if current is not None:
+                audio_home = _alternate_audio_home(layout, playlist_id, item.id, vdir, current)
+                _gather_audio(vdir, audio_home)
     if media is not None and item.selection is not None and not audio_mismatch:
         try:
+            # Tracks are replaced only along with the media: a failed fetch
+            # leaves the file and the tracks its entries list.
             alternates = _download_alternate_audio(
-                item, vdir, config, force, lock,
+                item, audio_home, config, force and status == "downloaded", lock,
                 quiet=quiet, cancel=cancel,
                 cache_root=layout.root,
             )
@@ -673,14 +953,15 @@ def _process_item_body(
                     print(f"    alternate audio failed: {redact(str(exc))}",
                           flush=True)
 
-    tracks = _audio_track_rows(item, vdir, alternates)
+    tracks = _audio_track_rows(item, audio_home, alternates)
     if audio_mismatch:
         # The media on disk was produced by an older policy and contains a
         # different audio track.  Do not relabel it as the newly selected one;
         # a forced re-download will replace it.
-        tracks = existing_meta.get("audio_tracks") or []
-    elif not tracks and existing_meta.get("audio_tracks"):
-        tracks = existing_meta["audio_tracks"]
+        tracks = _tracks_on_disk(existing_meta, audio_home)
+    elif not tracks and status != "downloaded":
+        # New media lists only its own tracks; old rows describe old media.
+        tracks = _tracks_on_disk(existing_meta, audio_home)
 
     meta = normalize_video(
         item.info,
@@ -697,6 +978,14 @@ def _process_item_body(
     # actually on disk even if YouTube's available renditions changed since.
     if status == "skipped" and existing_meta.get("format"):
         meta["format"] = existing_meta["format"]
+    if status == "downloaded":
+        # A replaced shared file: the entries pointed at it get its details.
+        sharers, shared_keys = list(repointed), ("format", "audio_tracks")
+    elif item.also_in and meta.get("audio_tracks") != existing_meta.get("audio_tracks"):
+        # Tracks added to a shared file's audio: every entry lists them.
+        sharers, shared_keys = _sharer_metas(layout, item.id), ("audio_tracks",)
+    else:
+        sharers, shared_keys = [], ()
     with PUBLISH_LOCK:
         # Another worker's publish may have renamed this file meanwhile; take
         # the current reference rather than the path seen above.
@@ -705,7 +994,10 @@ def _process_item_body(
             media = current
         meta["files"]["media"] = layout.relative_media(media) if media else None
         write_json(vdir / "meta.json", meta)
+        changed = _share_details(meta, sharers, shared_keys)
     refresh_video_quietly(layout, playlist_id, item.id)
+    for pid, vid in changed:
+        refresh_video_quietly(layout, pid, vid)
 
     transcript: TranscriptResult | None = None
     if fetch_transcripts and media is not None and not error:
@@ -769,6 +1061,8 @@ def download_probe(
     quality: str | None = None,
     refresh_existing: bool = False,
     upgrade: bool = False,
+    upgrade_shared: bool = False,
+    refresh_shared: bool = True,
     library_root: Path | None = None,
     cancel: Callable[[], bool] | None = None,
     on_item_start: StartCallback | None = None,
@@ -780,7 +1074,12 @@ def download_probe(
     ``quality`` (a review choice such as ``"720p"``) is remembered on the
     playlist so the next sync's review starts from it; ``None`` keeps the
     stored choice.  Videos the probe found already downloaded (``existing``)
-    keep their stored details unless ``refresh_existing`` re-reads them.
+    keep their stored details unless ``refresh_existing`` re-reads them
+    (``refresh_shared=False`` leaves out files other playlists use too).
+
+    A video whose media is in another playlist of the library is referenced,
+    not downloaded; ``upgrade_shared`` replaces such a file when it is below
+    the chosen quality and YouTube offers more.
     """
     lock = threading.Lock()
     if library_root is None:
@@ -817,6 +1116,22 @@ def download_probe(
     playlist_options["preserve_audio"] = bool(preserve_audio)
     if quality is not None:
         playlist_options["quality"] = str(quality)
+
+    # Where each video already is in the library, as of now: the review's
+    # view may be stale.  Videos another job was queued to fetch stay marked
+    # until a copy shows up.
+    annotated_at, index = fresh_index(layout)
+    annotate(
+        probe.items, index, layout, playlist_id,
+        queued=frozenset(i.id for i in probe.items if i.queued_elsewhere),
+    )
+    policy = quality if quality is not None else playlist_options.get("quality")
+    for item in probe.items:
+        # An upgrade job's own rule decides upgrades there.
+        item.upgrade_shared = bool(
+            upgrade_shared and not upgrade and item.shared_from is not None
+            and below_choice(item.shared_from, policy, bool(preserve_audio))
+        )
 
     # Apply the requested policy to the whole playlist before writing bytes.
     if target_mb_per_hour and target_mb_per_hour > 0:
@@ -958,6 +1273,8 @@ def download_probe(
                 fetch_transcripts=fetch_transcripts,
                 preserve_audio=bool(preserve_audio),
                 refresh_existing=refresh_existing,
+                refresh_shared=refresh_shared,
+                annotated_at=annotated_at,
                 upgrade=upgrade,
                 max_height=max_height or None,
             )
@@ -1076,15 +1393,20 @@ def download_probe(
     return FetchResult(pdir, playlist_doc, items, total)
 
 
-def media_lookup(layout: LibraryLayout) -> Callable[[str, str], bool]:
+def media_lookup(
+    layout: LibraryLayout, queued: frozenset[str] = frozenset()
+) -> Callable[[str, str], bool]:
     """``have(playlist_id, video_id)`` for :func:`probe_playlist`: whether
-    the video's media is already in ``layout``'s library."""
+    the video's media is already in ``layout``'s library, in this playlist
+    or another, or ``queued`` for another job to fetch."""
+    index = fresh_index(layout)[1]
 
     def have(playlist_id: str, video_id: str) -> bool:
-        try:
-            return find_media(layout, video_directory(layout, playlist_id, video_id)) is not None
-        except (OSError, ValueError):
-            return False
+        return (
+            video_id in queued
+            or index.find(video_id) is not None
+            or own_media(layout, playlist_id, video_id) is not None
+        )
 
     return have
 
@@ -1099,13 +1421,20 @@ def _stored_height(vdir: Path) -> int | None:
 def upgrade_lookup(layout: LibraryLayout, max_height: int | None) -> Callable[[str, str], bool]:
     """``have`` for an upgrade: videos already at or above ``max_height``
     count as done and are not read again.  Without a cap every downloaded
-    video is read, since only YouTube knows whether more is on offer."""
-    present = media_lookup(layout)
+    video is read, since only YouTube knows whether more is on offer.  A
+    video only in another playlist counts by that copy's height."""
+    if not max_height:
+        return lambda playlist_id, video_id: False
+    index = fresh_index(layout)[1]
 
     def have(playlist_id: str, video_id: str) -> bool:
-        if not max_height or not present(playlist_id, video_id):
-            return False
-        height = _stored_height(video_directory(layout, playlist_id, video_id))
+        if own_media(layout, playlist_id, video_id) is not None:
+            height = _stored_height(video_directory(layout, playlist_id, video_id))
+        else:
+            copy = index.find(video_id)
+            if copy is None:
+                return False
+            height = copy.height
         return height is not None and height >= max_height
 
     return have
@@ -1187,7 +1516,9 @@ def fetch_playlist(
         fetch_transcripts=fetch_transcripts,
         preserve_audio=preserve_audio,
         refresh_existing=refresh_existing,
+        refresh_shared=True,
         upgrade=upgrade,
+        upgrade_shared=False,  # no review here to choose it
         library_root=library_root,
         cancel=cancel,
         on_item_start=on_item_start,

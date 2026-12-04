@@ -69,7 +69,7 @@
     <h1>{{ job.title }}</h1>
     <p class="muted">
       {{ job.channel or "Unknown channel" }}
-      <span class="dot">·</span>{{ job.video_count }} video{% if job.video_count != 1 %}s{% endif %}{% if job.existing_count %} ({{ job.video_count - job.existing_count }} new){% endif %}
+      <span class="dot">·</span>{{ job.video_count }} video{% if job.video_count != 1 %}s{% endif %}{% if job.shared_count %} ({{ job.video_count - job.existing_count }} new{% if job.existing_count > job.shared_count %}, {{ job.existing_count - job.shared_count }} already downloaded{% endif %}, {{ job.shared_count }} already on the stick){% elif job.existing_count %} ({{ job.video_count - job.existing_count }} new){% endif %}
       <span class="dot">·</span>{{ job.total_duration|duration }}
       {% if job.library_label %}<span class="dot">·</span> storing on {{ job.library_label }}{% endif %}
     </p>
@@ -103,6 +103,17 @@
   stored below {{ job.upgrade_height }}p (or missing) {% if job.video_count - job.existing_count != 1 %}were{% else %}was{% endif %} read from YouTube.
   Each one is replaced only if YouTube now offers it taller; the rest of the playlist is left alone.
 </p>
+{% set shared_ns = namespace(count=0, titles=[]) %}
+{# Only the videos this pass reads: shared files already at the height are left alone. #}
+{% for item in job.items if item.also_in and not item.existing %}
+  {% set shared_ns.count = shared_ns.count + 1 %}
+  {% for title in item.also_in if title not in shared_ns.titles %}{% set _ = shared_ns.titles.append(title) %}{% endfor %}
+{% endfor %}
+{% if shared_ns.count %}
+<p class="muted small">
+  {{ shared_ns.count }} of these {% if shared_ns.count != 1 %}are{% else %}is{% endif %} also in other playlists ({{ shared_ns.titles|join(", ") }}); they get the upgrade too.
+</p>
+{% endif %}
 {% elif job.kind == "video" %}
 <p class="muted small">
   This video is added to
@@ -156,6 +167,69 @@
       <small class="muted">(descriptions, thumbnails, extra audio and missing transcripts; reads each one from YouTube, so it’s slower)</small></span>
   </label>
   {% endif %}
+  {% if not job.upgrade_height %}
+  {% set policy_text = job.suggested_policy|string %}
+  {% if policy_text.endswith("p") and policy_text[:-1].isdigit() %}
+    {% set head_text = "at lower quality than " ~ policy_text %}{% set upgrade_text = "Upgrade them to " ~ policy_text %}
+  {% elif policy_text == "native" %}
+    {% set head_text = "at lower quality than Native" %}{% set upgrade_text = "Upgrade them to Native" %}
+  {% elif policy_text == "efficient" %}
+    {% set head_text = "without high-quality audio" %}{% set upgrade_text = "Upgrade them" %}
+  {% else %}
+    {% set head_text = "at lower quality" %}{% set upgrade_text = "Upgrade them" %}
+  {% endif %}
+  {% set sq = namespace(rows=[], owners=[]) %}
+  {% for item in job.items if item.shared and (item.shared.audio_reason or item.shared.reasons.values()|select|list) %}
+    {% set sq.rows = sq.rows + [item] %}
+    {% if item.shared.owner_title not in sq.owners %}{% set sq.owners = sq.owners + [item.shared.owner_title] %}{% endif %}
+  {% endfor %}
+  {% if sq.rows %}
+  <div class="shared-notice" role="group" aria-label="Videos already on the stick" data-shared-quality>
+    <p>
+      <span data-shared-quality-count>{{ sq.rows|length }}</span>
+      <span data-shared-quality-noun>video{% if sq.rows|length != 1 %}s are{% else %} is{% endif %}</span>
+      already on the stick <span data-shared-head>{{ head_text }}</span>:
+    </p>
+    <ul class="shared-list">
+      {% for item in sq.rows %}
+      <li data-shared-row data-reasons='{{ item.shared.reasons|tojson }}' data-audio-reason='{{ (item.shared.audio_reason or "")|tojson }}' data-owner='{{ item.shared.owner_title|tojson }}'>
+        {{ item.title }} — <span data-shared-reason>{% if item.shared.height %}{{ item.shared.height }}p{% else %}unknown height{% endif %}</span>
+        <span class="muted">(in {{ item.shared.owner_title }})</span>
+      </li>
+      {% endfor %}
+    </ul>
+    <label class="check-row">
+      <input type="radio" name="shared_quality" value="keep" checked>
+      <span>Keep the copies on the stick</span>
+    </label>
+    <label class="check-row">
+      <input type="radio" name="shared_quality" value="upgrade">
+      <span data-shared-upgrade-label>{{ upgrade_text }}</span>
+    </label>
+    <p class="muted small">Upgrading replaces the one shared file, so <span data-shared-owners>{{ sq.owners|join(", ") }}</span> <span data-shared-owners-verb>{% if sq.owners|length == 1 %}gets{% else %}get{% endif %}</span> it too.</p>
+  </div>
+  {% endif %}
+  {% if job.existing_count %}
+  {% set rs = namespace(count=0) %}
+  {% for item in job.items if item.existing and (item.shared or item.also_in) %}{% set rs.count = rs.count + 1 %}{% endfor %}
+  {% if rs.count %}
+  <div class="shared-notice" role="group" aria-label="Refreshing shared videos" data-shared-refresh{% if not job.refresh_existing %} hidden{% endif %}>
+    <p>
+      {{ rs.count }} of these {% if rs.count != 1 %}are{% else %}is{% endif %} shared with other playlists. Refreshing re-reads them from
+      YouTube and updates their details everywhere they appear.
+    </p>
+    <label class="check-row">
+      <input type="radio" name="refresh_shared" value="skip" checked>
+      <span>Skip the shared ones</span>
+    </label>
+    <label class="check-row">
+      <input type="radio" name="refresh_shared" value="all">
+      <span>Refresh all</span>
+    </label>
+  </div>
+  {% endif %}
+  {% endif %}
+  {% endif %}
   <button type="submit" class="btn primary">
     {% if job.upgrade_height %}Upgrade to {{ job.upgrade_height }}p
     {% elif job.kind == "video" %}Add to {{ job.target_playlist_title }}
@@ -189,9 +263,9 @@
         {% if item.error_kind == "region_blocked" %}{{ item.error }}{% if not proxies_set %} <a href="/settings#proxies">Set up proxies</a>{% endif %}
         {% elif item.error_kind == "age_restricted" %}{{ item.error }}{% if not age_gate_set %} <a href="/settings#age-gate">Set up the age sign-in</a>{% endif %}
         {% elif item.error %}unavailable
-        {% elif item.existing %}already downloaded
-        {% else %}{{ item.height }}p {{ item.video_codec }}{% if item.fps %} {{ item.fps|round|int }}fps{% endif %}{% if item.container %} · {{ item.container }}{% endif %}{% if item.audio_detail %} · {{ item.audio_detail }}{% endif %}{% if item.audio_alternates %} · +{{ item.audio_alternates }} alt audio{% endif %}
-        {% endif %}
+        {% elif item.existing %}{% if item.shared %}already on the stick · in {{ item.shared.owner_title }}{% if item.shared.height %} · {{ item.shared.height }}p{% endif %}{% elif item.queued_elsewhere %}being downloaded by another job{% else %}already downloaded{% endif %}
+        {%- else %}{{ item.height }}p {{ item.video_codec }}{% if item.fps %} {{ item.fps|round|int }}fps{% endif %}{% if item.container %} · {{ item.container }}{% endif %}{% if item.audio_detail %} · {{ item.audio_detail }}{% endif %}{% if item.audio_alternates %} · +{{ item.audio_alternates }} alt audio{% endif %}
+        {%- endif %}{% if item.also_in and not item.error %} · also in {{ item.also_in|join(", ") }}{% endif %}
       </td>
       <td class="num">{% if item.size %}{{ item.size|bytes }}{% else %}—{% endif %}</td>
       <td class="num muted">{% if item.native_size %}{{ item.native_size|bytes }}{% else %}—{% endif %}</td>

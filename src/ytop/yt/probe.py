@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
 from yt_dlp import YoutubeDL
@@ -50,6 +51,9 @@ from .signin import (
     is_age_gated,
     using_signin,
 )
+
+if TYPE_CHECKING:
+    from .shared import SharedCopy
 
 log = logging.getLogger(__name__)
 
@@ -148,6 +152,16 @@ class ProbedItem:
     # An age-gated video read signed in with ``Config.age_gate_browser``:
     # the download must sign in the same way.
     signed_in: bool = False
+    # Not in this playlist yet, but its media is in another playlist of the
+    # library: the download writes a reference to that file (see yt.shared).
+    shared_from: SharedCopy | None = None
+    # Titles of the other playlists using this video's media file.
+    also_in: tuple[str, ...] = ()
+    # Queued or downloading in another job on the library: not read here;
+    # the download waits for that job and references its file.
+    queued_elsewhere: bool = False
+    # The review chose to upgrade this shared copy to the wanted quality.
+    upgrade_shared: bool = False
 
 
 @dataclass

@@ -36,6 +36,7 @@ from ..config import SESSION_AUTH, Config, load_config
 from ..fsinfo import fits_on, free_bytes
 from ..libraries import READ_ONLY_MESSAGE, LibraryRef, LibrarySet
 from ..timing import Phase, summary_lines
+from ..yt import shared
 from ..yt.download import (
     ItemResult,
     download_probe,
@@ -237,6 +238,13 @@ class Job:
     # whether the download re-reads their details anyway.
     existing_count: int = 0
     refresh_existing: bool = False
+    # Videos already on the stick only in other playlists, or being
+    # downloaded by another job; the choices made on the review about
+    # lower-quality shared copies ("keep" | "upgrade") and about refreshing
+    # shared files (False: reuse their stored details).
+    shared_count: int = 0
+    shared_quality: str = "keep"
+    refresh_shared: bool = False
     # An upgrade pass (``ytop fetch --upgrade``): only videos stored below
     # this height (or missing) are read again; 0 is an ordinary sync.
     upgrade_height: int = 0
@@ -408,9 +416,12 @@ def _compact_probe(
     tier_totals = {height: 0 for height in QUALITY_TIERS}
     fat32_count = 0
     existing_count = 0
+    shared_count = 0
     for item in probe.items:
+        place = _library_place(item)
         if item.existing:
             existing_count += 1
+            shared_count += bool(item.shared_from or item.queued_elsewhere)
             duration = item.duration or 0
             total_duration += duration
             items.append({
@@ -427,6 +438,7 @@ def _compact_probe(
                 "native_height": None,
                 "native_codec": None,
                 "fat32_warning": False,
+                **place,
             })
             continue
         selection = item.selection
@@ -473,6 +485,7 @@ def _compact_probe(
             "native_height": native.video.get("height") if native else None,
             "native_codec": native.video_family if native else None,
             "fat32_warning": fat32_warning,
+            **place,
         }
         if selection is not None:
             item_row.update({
@@ -505,7 +518,34 @@ def _compact_probe(
         "fat32_warning": fat32_count > 0,
         "fat32_count": fat32_count,
         "existing_count": existing_count,
+        "shared_count": shared_count,
         "items": items,
+    }
+
+
+def _library_place(item: ProbedItem) -> dict:
+    """Where else in the library a probed video's media is: the review row's
+    ``shared`` (a copy only in another playlist), ``also_in`` and
+    ``queued_elsewhere``.  ``reasons`` gives, for each quality choice, why the
+    copy's height falls short of it (``None``: it does not); the standard
+    audio reason is separate, as it depends on a later tick."""
+    copy = item.shared_from
+    row = None
+    if copy is not None:
+        policies = ("efficient", *TIER_POLICIES, "native")
+        row = {
+            "owner_title": copy.owner_title,
+            "height": copy.height,
+            "reasons": {
+                policy: shared.below_choice(copy, policy, False)
+                for policy in policies
+            },
+            "audio_reason": shared.below_choice(copy, None, True),
+        }
+    return {
+        "shared": row,
+        "also_in": list(item.also_in),
+        "queued_elsewhere": bool(item.queued_elsewhere),
     }
 
 
@@ -635,7 +675,38 @@ class JobManager:
             return None
         if job.upgrade_height:
             return upgrade_lookup(ref.layout, job.upgrade_height)
-        return media_lookup(ref.layout)
+        return media_lookup(ref.layout, self._queued_elsewhere(job))
+
+    def _queued_elsewhere(self, job: Job) -> frozenset[str]:
+        """Ids of videos other jobs on the job's library will fetch (queued
+        or downloading); a review does not read them from YouTube."""
+        if not job.library_id:
+            return frozenset()
+        with self._lock:
+            return frozenset(
+                row["id"]
+                for other in self._jobs.values()
+                if other.id != job.id
+                and other.library_id == job.library_id
+                and other.status in {"queued", "running"}
+                for row in other.items
+                if row.get("status") in {"pending", "downloading"}
+                and not row.get("existing") and not row.get("error")
+            )
+
+    def _annotate_probe(self, job: Job, probe: ProbeResult) -> None:
+        """Note which probed videos are shared with, or being fetched for,
+        other playlists of the job's library."""
+        ref = self._lib.libraries.get(job.library_id) if job.library_id else None
+        if ref is None:
+            return
+        shared.annotate(
+            probe.items,
+            shared.MediaIndex.build(ref.layout),
+            ref.layout,
+            str(probe.playlist.get("id") or ""),
+            queued=self._queued_elsewhere(job),
+        )
 
     def _job_cache_root(self, job: Job) -> Path | None:
         """Where yt-dlp's cache lives: the job's destination library, else
@@ -1640,6 +1711,7 @@ class JobManager:
             job_id, str(probe.playlist.get("id") or "")
         )
         started = time.monotonic()
+        self._annotate_probe(self.get(job_id) or job, probe)
         review = _compact_probe(probe, config, preserve, destination)
         timings = [*probe.timings, Phase("reviewing", time.monotonic() - started)]
         for line in summary_lines(timings):
@@ -1665,6 +1737,7 @@ class JobManager:
             fat32_warning=review["fat32_warning"],
             fat32_count=review["fat32_count"],
             existing_count=review["existing_count"],
+            shared_count=review["shared_count"],
             items=review["items"],
             in_library=resolved is not None,
             current_id=None,
@@ -2089,7 +2162,11 @@ class JobManager:
         *,
         preserve_audio: bool | None = None,
         refresh_existing: bool = False,
+        shared_quality: str = "keep",
+        refresh_shared: bool = False,
     ) -> Job:
+        if shared_quality not in {"keep", "upgrade"}:
+            raise ValueError(f"unknown choice for shared copies: {shared_quality}")
         # List first, outside the job lock: a re-plugged library whose
         # recovery was deferred (it cannot wait for PUBLISH_LOCK under the
         # job lock) is recovered here instead of looking unplugged below.
@@ -2176,6 +2253,10 @@ class JobManager:
             job.paused_from = ""
             job.policy = policy
             job.refresh_existing = bool(refresh_existing)
+            job.shared_quality = (
+                "keep" if job.upgrade_height else shared_quality
+            )
+            job.refresh_shared = bool(refresh_shared)
             job.target_mb_per_hour = target_mb
             job.max_height = max_height
             job.error = None
@@ -2552,6 +2633,8 @@ class JobManager:
                 preserve_audio=job.preserve_audio,
                 refresh_existing=job.refresh_existing,
                 upgrade=bool(job.upgrade_height),
+                upgrade_shared=job.shared_quality == "upgrade",
+                refresh_shared=job.refresh_shared,
                 # A single video added to a playlist leaves its quality alone.
                 quality=None if job.kind == "video" else job.policy,
                 library_root=location.root,

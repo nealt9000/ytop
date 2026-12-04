@@ -459,7 +459,12 @@ def _media_ref(meta: dict | None) -> str | None:
 
 def find_media(layout: LibraryLayout, video_dir: Path) -> Path | None:
     """The media file ``meta.json`` points at, if it exists and is non-empty."""
-    meta = read_json(Path(video_dir) / "meta.json")
+    return media_of(layout, read_json(Path(video_dir) / "meta.json"))
+
+
+def media_of(layout: LibraryLayout, meta: dict | None) -> Path | None:
+    """The media file ``meta`` (a read ``meta.json``) points at, if it exists
+    and is non-empty."""
     path = layout.resolve_media(_media_ref(meta))
     if path is None:
         return None
@@ -670,8 +675,9 @@ def normalize_video(
             "fps": selection.video.get("fps") if selection else None,
             "container": selection.container if selection else None,
         },
-        "audio_tracks": audio_tracks or (
-            existing.get("audio_tracks") if existing else []
+        # A list given (even empty) is the media's tracks; None keeps them.
+        "audio_tracks": audio_tracks if audio_tracks is not None else (
+            existing.get("audio_tracks") or []
         ),
         "files": {
             "media": media_file,

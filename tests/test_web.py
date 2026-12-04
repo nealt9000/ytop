@@ -1112,3 +1112,171 @@ def test_review_page_lists_tiers_with_fits_marker(
     assert "fits" in page and " free)" in page
     assert re.search(r'value="efficient"\s+checked', page)
     assert not re.search(r'value="native"\s+checked', page)
+
+
+def _ready_job_with_rows(client: TestClient, monkeypatch, rows: list[dict],
+                         **fields) -> str:
+    """A ready review whose rows are replaced by ``rows`` (each filled out)."""
+    from test_jobs import _tier_probe
+
+    def probe(value, config, on_total=None, on_item=None, **kwargs):
+        result = _tier_probe((360, 720, 1080))
+        result.playlist = {"id": "PLTESTSHARE000000000000000000001", "title": "Mix"}
+        if on_total:
+            on_total(len(result.items))
+        return result
+
+    monkeypatch.setattr(jobs_module, "probe_playlist", probe)
+    response = client.post(
+        "/add",
+        data={"url": "https://www.youtube.com/playlist?list=PLTESTSHARE000000000000000000001"},
+        follow_redirects=False,
+    )
+    job_id = response.headers["location"].rsplit("/", 1)[-1]
+    _wait_for_job(client, job_id, "ready")
+    job = client.app.state.jobs._jobs[job_id]  # get() hands out a copy
+    job.video_count = len(rows)
+    job.items = [
+        {"index": n, "id": f"s{n}", "title": f"Song {n}", "duration": 60,
+         "duration_label": "1:00", "error": None, "size": 0, "native_size": 0,
+         "existing": False, "shared": None, "also_in": [],
+         "queued_elsewhere": False, **row}
+        for n, row in enumerate(rows, start=1)
+    ]
+    for name, value in fields.items():
+        setattr(job, name, value)
+    return job_id
+
+
+_SHARED_480 = {
+    "owner_title": "Road trip", "height": 480,
+    "reasons": {"efficient": None, "480p": None, "720p": "480p",
+                "1080p": "480p", "native": "480p"},
+    "audio_reason": "standard audio",
+}
+
+
+def test_review_page_shows_shared_rows_and_notices(
+    client: TestClient, monkeypatch,
+):
+    job_id = _ready_job_with_rows(
+        client, monkeypatch,
+        [
+            {"existing": True, "shared": _SHARED_480, "also_in": ["Watch later"]},
+            {"existing": True, "queued_elsewhere": True},
+            {"existing": True, "also_in": ["Gym"]},
+            {"existing": False},
+        ],
+        existing_count=3, shared_count=2, refresh_existing=True,
+    )
+    page = client.get(f"/add/{job_id}").text
+    assert "(1 new, 1 already downloaded, 2 already on the stick)" in page
+    assert "already on the stick · in Road trip · 480p · also in Watch later" in page
+    assert "being downloaded by another job" in page
+    assert "already downloaded · also in Gym" in page
+    # Quality notice: both choices, Keep preselected, rows carry the reasons.
+    assert re.search(r'name="shared_quality" value="keep" checked', page)
+    assert 'name="shared_quality" value="upgrade"' in page
+    assert "Keep the copies on the stick" in page and "Upgrade them" in page
+    assert "Upgrading replaces the one shared file, so" in page
+    assert "data-reasons=" in page and "data-audio-reason=" in page
+    # Refresh notice: shown while the tick is on, Skip preselected.
+    assert re.search(r'name="refresh_shared" value="skip" checked', page)
+    assert 'name="refresh_shared" value="all"' in page
+    assert "2 of these are shared with other playlists" in page
+    assert "Skip the shared ones" in page and "Refresh all" in page
+    assert "data-shared-refresh hidden" not in page
+
+
+def test_review_page_shared_notice_wording_follows_the_policy(
+    client: TestClient, monkeypatch,
+):
+    rows = [{"existing": True, "shared": _SHARED_480}]
+    native = _ready_job_with_rows(
+        client, monkeypatch, rows, existing_count=1, shared_count=1,
+        suggested_policy="native",
+    )
+    page = client.get(f"/add/{native}").text
+    assert "at lower quality than Native" in page
+    assert "Upgrade them to Native" in page
+    assert "the chosen quality" not in page
+    efficient = _ready_job_with_rows(
+        client, monkeypatch, rows, existing_count=1, shared_count=1,
+        suggested_policy="efficient",
+    )
+    page = client.get(f"/add/{efficient}").text
+    assert "without high-quality audio" in page
+    assert "Upgrade them<" in page
+
+
+def test_review_header_leaves_out_a_zero_own_count(client: TestClient, monkeypatch):
+    job_id = _ready_job_with_rows(
+        client, monkeypatch,
+        [{"existing": True, "shared": _SHARED_480}, {"existing": False}],
+        existing_count=1, shared_count=1,
+    )
+    page = client.get(f"/add/{job_id}").text
+    assert "(1 new, 1 already on the stick)" in page
+    assert "0 already downloaded" not in page
+
+
+def test_review_page_refresh_notice_starts_hidden_without_the_tick(
+    client: TestClient, monkeypatch,
+):
+    job_id = _ready_job_with_rows(
+        client, monkeypatch,
+        [{"existing": True, "also_in": ["Gym"]}],
+        existing_count=1, refresh_existing=False,
+    )
+    page = client.get(f"/add/{job_id}").text
+    assert "data-shared-refresh hidden" in page
+    assert "data-shared-quality" not in page
+
+
+def test_review_page_has_no_notices_without_shared_rows(
+    client: TestClient, monkeypatch,
+):
+    job_id = _ready_job_with_rows(
+        client, monkeypatch, [{"existing": True}, {"existing": False}],
+        existing_count=1,
+    )
+    page = client.get(f"/add/{job_id}").text
+    assert "data-shared-quality" not in page
+    assert "data-shared-refresh" not in page
+    assert "already on the stick" not in page
+    assert "(1 new)" in page
+
+
+def test_upgrade_review_says_which_videos_are_in_other_playlists(
+    client: TestClient, monkeypatch,
+):
+    job_id = _ready_job_with_rows(
+        client, monkeypatch,
+        [{"also_in": ["Road trip", "Gym"]}, {"also_in": ["Gym"]}, {}],
+        upgrade_height=1080,
+    )
+    page = client.get(f"/add/{job_id}").text
+    assert (
+        "2 of these are also in other playlists (Road trip, Gym); "
+        "they get the upgrade too."
+    ) in page
+    assert "data-shared-quality" not in page
+
+
+def test_upgrade_review_counts_only_shared_videos_it_reads(
+    client: TestClient, monkeypatch,
+):
+    """A shared file already at the height is not read and not touched."""
+    job_id = _ready_job_with_rows(
+        client, monkeypatch,
+        [{"also_in": ["Road trip"]},
+         {"also_in": ["Gym"], "existing": True},
+         {}],
+        existing_count=1, upgrade_height=1080,
+    )
+    page = client.get(f"/add/{job_id}").text
+    assert (
+        "1 of these is also in other playlists (Road trip); "
+        "they get the upgrade too."
+    ) in page
+    assert "Gym);" not in page

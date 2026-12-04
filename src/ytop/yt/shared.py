@@ -1,0 +1,116 @@
+"""Library-wide index of downloaded media, so a video already anywhere in the
+library is reused instead of downloaded again."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from ytop.layout import LibraryLayout
+from ytop.publish import iter_video_metas
+from ytop.yt.metadata import find_media, read_json
+
+_TIER = re.compile(r"^(\d+)p$")
+
+
+@dataclass(frozen=True)
+class SharedCopy:
+    video_id: str
+    relative_media: str  # files.media ref
+    owner_id: str  # playlist whose media folder holds the file
+    owner_title: str
+    source_dir: Path  # a meta dir referencing it (owner's if it has one)
+    height: int | None  # meta["format"]["height"]
+    audio_id: str | None  # meta["format"]["audio_id"]
+    owner_quality: str | None  # owner playlist options["quality"]
+    owner_preserve_audio: bool  # owner playlist options["preserve_audio"]
+    playlists: tuple[tuple[str, str], ...]  # (playlist_id, title) of every ref
+
+
+def _first_component(ref: str) -> str:
+    return ref.replace("\\", "/").split("/", 1)[0]
+
+
+class MediaIndex:
+    def __init__(self, copies: dict[str, SharedCopy]):
+        self._copies = copies
+
+    @classmethod
+    def build(cls, layout: LibraryLayout) -> "MediaIndex":
+        playlists: dict[str, dict] = {}
+        owner_by_folder: dict[str, str] = {}
+
+        def playlist(pid: str) -> dict:
+            if pid not in playlists:
+                doc = read_json(layout.playlist_meta_dir(pid) / "playlist.json") or {}
+                playlists[pid] = doc
+                if doc.get("folder"):
+                    owner_by_folder.setdefault(str(doc["folder"]), pid)
+            return playlists[pid]
+
+        # video id -> media ref -> [(playlist_id, meta dir, meta)]
+        found: dict[str, dict[str, list[tuple[str, Path, dict]]]] = {}
+        for pid, vid, meta_path, meta in iter_video_metas(layout):
+            playlist(pid)
+            video_dir = meta_path.parent
+            if find_media(layout, video_dir) is None:
+                continue
+            ref = meta["files"]["media"]
+            found.setdefault(vid, {}).setdefault(ref, []).append((pid, video_dir, meta))
+
+        copies: dict[str, SharedCopy] = {}
+        for vid, by_ref in found.items():
+            chosen = None  # prefer a ref whose owner playlist references it
+            for ref, entries in by_ref.items():
+                owner = owner_by_folder.get(_first_component(ref))
+                owned = next((e for e in entries if e[0] == owner), None)
+                if owned is not None:
+                    chosen = (ref, entries, owner, owned)
+                    break
+            if chosen is None:
+                ref, entries = next(iter(by_ref.items()))
+                owner = owner_by_folder.get(_first_component(ref)) or entries[0][0]
+                chosen = (ref, entries, owner, entries[0])
+            ref, entries, owner, source = chosen
+            doc = playlist(owner)
+            options = doc.get("options") if isinstance(doc.get("options"), dict) else {}
+            fmt = source[2].get("format")
+            fmt = fmt if isinstance(fmt, dict) else {}
+            height = fmt.get("height")
+            quality = options.get("quality")
+            audio_id = fmt.get("audio_id")
+            copies[vid] = SharedCopy(
+                video_id=vid,
+                relative_media=ref,
+                owner_id=owner,
+                owner_title=str(doc.get("title") or owner),
+                source_dir=source[1],
+                height=height if isinstance(height, int) else None,
+                audio_id=str(audio_id) if audio_id else None,
+                owner_quality=str(quality) if quality else None,
+                owner_preserve_audio=bool(options.get("preserve_audio")),
+                playlists=tuple(
+                    (pid, str(playlist(pid).get("title") or pid))
+                    for pid, _, _ in entries
+                ),
+            )
+        return cls(copies)
+
+    def find(self, video_id: str) -> SharedCopy | None:
+        return self._copies.get(video_id)
+
+
+def below_choice(copy: SharedCopy, policy: str | None, preserve_audio: bool) -> str | None:
+    """Why ``copy`` falls short of the wanted quality, or ``None`` if it is fine."""
+    reasons: list[str] = []
+    shown = f"{copy.height}p" if copy.height is not None else "unknown height"
+    tier = _TIER.match(policy or "")
+    if tier:
+        if copy.height is None or copy.height < int(tier.group(1)):
+            reasons.append(shown)
+    elif policy == "native" and copy.owner_quality != "native":
+        reasons.append(shown)
+    if preserve_audio and not copy.owner_preserve_audio:
+        reasons.append("standard audio")
+    return ", ".join(reasons) or None

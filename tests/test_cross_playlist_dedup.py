@@ -375,3 +375,107 @@ def test_owner_gone_when_writing_reference_downloads_instead(
     assert calls == ["vidS"]
     media = find_media(layout, layout.video_meta_dir("PL2", "vidS"))
     assert media is not None and media.is_file()
+
+
+# --- upgrades of shared files -------------------------------------------------
+
+TALL = {"format_id": "399", "vcodec": "av01.0.08M.08", "acodec": "none",
+        "height": 1080, "width": 1920, "fps": 30, "ext": "webm"}
+RICH_AUDIO = {"format_id": "251", "vcodec": "none", "acodec": "opus",
+              "abr": 160, "language": "en", "ext": "webm"}
+
+
+def _offer(state: dict, video_id: str, *formats: dict) -> None:
+    """YouTube now also offers ``formats`` for ``video_id``."""
+    for entry in state["items"]:
+        if entry.id == video_id:
+            entry.info["formats"] = list(entry.info["formats"]) + list(formats)
+
+
+def _upgrade_pl2(tmp_path: Path, two_playlists, *, upgrade_shared: bool,
+                 offer: tuple[dict, ...] = (TALL,), preserve_audio: bool = False):
+    """PL1 = [vidS] at 240p; PL2 = [vidS] is reviewed at 1080p, YouTube
+    offering ``offer`` too, and downloaded with the given shared choice."""
+    calls, state, extracted = two_playlists
+    layout = make_library(tmp_path)
+    _add(layout.root, state, "PL1", ["vidS"])
+    before = _meta(layout, "PL1", "vidS")["files"]["media"]
+    calls.clear()
+    extracted.clear()
+    probe = _review(layout.root, state, "PL2", ["vidS"])
+    _offer(state, "vidS", *offer)
+    download_mod.download_probe(
+        probe, Config(), library_root=layout.root,
+        quality="1080p", max_height=1080, preserve_audio=preserve_audio,
+        upgrade_shared=upgrade_shared,
+    )
+    return layout, calls, extracted, before
+
+
+def test_upgrade_shared_replaces_the_one_file(tmp_path: Path, two_playlists):
+    layout, calls, _, before = _upgrade_pl2(tmp_path, two_playlists, upgrade_shared=True)
+
+    assert calls == ["vidS"]
+    assert len(_media_files(layout.root)) == 1
+    owner, referrer = _meta(layout, "PL1", "vidS"), _meta(layout, "PL2", "vidS")
+    assert owner["files"]["media"] == referrer["files"]["media"]
+    assert owner["format"]["height"] == 1080
+    assert referrer["format"]["height"] == 1080
+    # Each playlist keeps its own place in its details.
+    assert owner["playlist"]["id"] == "PL1"
+    assert referrer["playlist"]["id"] == "PL2"
+    assert find_media(layout, layout.video_meta_dir("PL1", "vidS")).is_file()
+
+
+def test_keep_shared_leaves_low_copy(tmp_path: Path, two_playlists):
+    layout, calls, extracted, before = _upgrade_pl2(
+        tmp_path, two_playlists, upgrade_shared=False
+    )
+
+    assert calls == [] and extracted == []
+    assert _meta(layout, "PL1", "vidS")["files"]["media"] == before
+    assert _meta(layout, "PL2", "vidS")["files"]["media"] == before
+    assert _meta(layout, "PL1", "vidS")["format"]["height"] == 240
+
+
+def test_upgrade_with_no_taller_offer_keeps_file(tmp_path: Path, two_playlists):
+    layout, calls, _, before = _upgrade_pl2(
+        tmp_path, two_playlists, upgrade_shared=True, offer=()
+    )
+
+    assert calls == []
+    assert len(_media_files(layout.root)) == 1
+    assert _meta(layout, "PL1", "vidS")["files"]["media"] == before
+    assert _meta(layout, "PL2", "vidS")["files"]["media"] == before
+
+
+def test_upgrade_job_on_referrer_does_not_fork(tmp_path: Path, two_playlists):
+    calls, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    _add(layout.root, state, "PL1", ["vidS"])
+    _add(layout.root, state, "PL2", ["vidS"])
+    calls.clear()
+    _offer(state, "vidS", TALL)
+
+    download_mod.fetch_playlist(
+        "PL2", Config(), library_root=layout.root, upgrade=True, max_height=1080
+    )
+
+    assert calls == ["vidS"]
+    assert len(_media_files(layout.root)) == 1
+    owner, referrer = _meta(layout, "PL1", "vidS"), _meta(layout, "PL2", "vidS")
+    assert owner["files"]["media"] == referrer["files"]["media"]
+    assert owner["format"]["height"] == referrer["format"]["height"] == 1080
+
+
+def test_standard_audio_upgrade(tmp_path: Path, two_playlists):
+    layout, calls, _, _ = _upgrade_pl2(
+        tmp_path, two_playlists, upgrade_shared=True, offer=(RICH_AUDIO,),
+        preserve_audio=True,
+    )
+
+    assert calls == ["vidS"]
+    assert len(_media_files(layout.root)) == 1
+    owner, referrer = _meta(layout, "PL1", "vidS"), _meta(layout, "PL2", "vidS")
+    assert owner["files"]["media"] == referrer["files"]["media"]
+    assert owner["format"]["audio_id"] == referrer["format"]["audio_id"] == "251"

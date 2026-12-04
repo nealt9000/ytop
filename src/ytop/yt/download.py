@@ -22,7 +22,7 @@ from ..config import Config
 from ..fsinfo import fits_on
 from ..index import refresh_video_quietly
 from ..layout import LibraryLayout, read_library
-from ..publish import PUBLISH_LOCK, playlist_folder, publish_download
+from ..publish import PUBLISH_LOCK, iter_video_metas, playlist_folder, publish_download
 from ..toolchain import ffmpeg_path
 from ..transcripts.fetch import (
     TranscriptResult,
@@ -704,6 +704,33 @@ def _shared_upgrade_wanted(item: ProbedItem, vdir: Path, preserve_audio: bool) -
     )
 
 
+def _share_format(
+    layout: LibraryLayout, playlist_id: str, video_id: str, meta: dict
+) -> list[tuple[str, str]]:
+    """Give every other entry for the media just fetched (a shared file
+    replaced in place) its ``format`` and ``audio_tracks``: they describe
+    the one file.  Each entry's own details (title, description, thumbnail,
+    playlist place) stay.  The caller holds ``PUBLISH_LOCK``.  Returns the
+    entries changed."""
+    ref = (meta.get("files") or {}).get("media")
+    if not ref:
+        return []
+    shared = {key: meta[key] for key in ("format", "audio_tracks") if key in meta}
+    changed: list[tuple[str, str]] = []
+    for pid, vid, path, other in iter_video_metas(layout):
+        if (pid, vid) == (playlist_id, video_id):
+            continue
+        files = other.get("files")
+        if not isinstance(files, dict) or files.get("media") != ref:
+            continue
+        if all(other.get(key) == value for key, value in shared.items()):
+            continue
+        other.update(shared)
+        write_json(path, other)
+        changed.append((pid, vid))
+    return changed
+
+
 def _process_item_body(
     item: ProbedItem,
     playlist: dict,
@@ -857,7 +884,13 @@ def _process_item_body(
             media = current
         meta["files"]["media"] = layout.relative_media(media) if media else None
         write_json(vdir / "meta.json", meta)
+        sharers = (
+            _share_format(layout, playlist_id, item.id, meta)
+            if status == "downloaded" else []
+        )
     refresh_video_quietly(layout, playlist_id, item.id)
+    for pid, vid in sharers:
+        refresh_video_quietly(layout, pid, vid)
 
     transcript: TranscriptResult | None = None
     if fetch_transcripts and media is not None and not error:

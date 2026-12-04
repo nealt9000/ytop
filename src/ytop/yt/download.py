@@ -67,7 +67,17 @@ from .probe import (
 )
 from .proxies import covering_countries, redact, using_proxy
 from .rawinfo import trim_raw_info
-from .shared import MediaIndex, annotate, below_choice, claim, copy_video_meta
+from .shared import (
+    annotate,
+    below_choice,
+    bump,
+    cached_index,
+    claim,
+    copy_video_meta,
+    fresh_index,
+    generation,
+    own_media,
+)
 from .signin import using_signin
 
 
@@ -293,6 +303,7 @@ def _download_media(
     if staged is None:
         raise RuntimeError("yt-dlp reported success but produced no media file")
     media = publish_download(layout, playlist_id, item.id, staged)
+    bump(layout.root)
     shutil.rmtree(partial, ignore_errors=True)
     return media, "downloaded"
 
@@ -498,8 +509,40 @@ def _write_reference(
         if media is None:
             shutil.rmtree(vdir, ignore_errors=True)
             return None
+    bump(layout.root)
     refresh_video_quietly(layout, playlist_id, item.id)
     return media
+
+
+def _reference_shared(
+    item: ProbedItem,
+    playlist: dict,
+    layout: LibraryLayout,
+    lock: threading.Lock,
+    *,
+    keep: bool,
+    quiet: bool,
+) -> tuple[ItemResult, dict] | None:
+    """For a video whose media is only in other playlists, write this
+    playlist's reference to it; with ``keep`` that is the item's result.
+    None when there is nothing to reference or more is to be done (a
+    refresh, an upgrade).  A source gone since the index was built is
+    looked up once more in a fresh index, then fetched as usual."""
+    playlist_id = str(playlist.get("id") or "")
+    if item.shared_from is None or own_media(layout, playlist_id, item.id) is not None:
+        return None
+    vdir = video_directory(layout, playlist_id, item.id)
+    media = _write_reference(item, playlist, layout, vdir)
+    if media is None:
+        annotate([item], fresh_index(layout)[1], layout, playlist_id)
+        if item.shared_from is not None:
+            media = _write_reference(item, playlist, layout, vdir)
+        if media is None:
+            item.shared_from = None  # gone since the review: fetch it
+            return None
+    if not keep:
+        return None
+    return _keep_existing(item, layout, playlist_id, vdir, media, lock, quiet=quiet)
 
 
 def _keep_existing(
@@ -550,6 +593,7 @@ def _process_item(
     lock: threading.Lock,
     *,
     refresh_shared: bool = True,
+    annotated_at: int | None = None,
     **kwargs,
 ) -> tuple[ItemResult, dict]:
     """Process one item; a video read through a proxy or the age-gate sign-in
@@ -560,28 +604,37 @@ def _process_item(
     A video whose media is in another playlist of the library
     (``item.shared_from``) gets a reference to that file instead of a
     download.  The video id is held for the whole step, so two jobs never
-    fetch it at once; one that had to wait looks again for the other's file.
+    fetch it at once.  The item is looked up again (in an index rescanned
+    only after media was published) when it waited, when downloads have
+    published since it was annotated at ``annotated_at``, and just before
+    fetching media, so a copy that arrived meanwhile is referenced instead.
     ``refresh_shared=False`` keeps the stored details of shared files on a
     refresh (``refresh_existing``)."""
     playlist_id = str(playlist.get("id") or "")
+    quiet = bool(kwargs.get("quiet"))
     with claim(layout.root, item.id, cancel=kwargs.get("cancel")) as waited:
-        if waited or item.queued_elsewhere:
-            annotate([item], MediaIndex.build(layout), layout, playlist_id)
+        if (waited or item.queued_elsewhere or annotated_at is None
+                or generation(layout.root) != annotated_at):
+            annotate([item], cached_index(layout)[1], layout, playlist_id)
         refresh = bool(kwargs.get("refresh_existing")) and (
             refresh_shared or not item.also_in
         )
         kwargs["refresh_existing"] = refresh
-        if item.shared_from is not None and _own_media(layout, playlist_id, item.id) is None:
-            vdir = video_directory(layout, playlist_id, item.id)
-            media = _write_reference(item, playlist, layout, vdir)
-            if media is None:
-                item.shared_from = None  # gone since the review: fetch it
-            elif not (force or kwargs.get("upgrade") or item.upgrade_shared or refresh):
-                return _keep_existing(item, layout, playlist_id, vdir, media, lock,
-                                      quiet=bool(kwargs.get("quiet")))
+        keep = not (force or kwargs.get("upgrade") or item.upgrade_shared or refresh)
+        kept = _reference_shared(item, playlist, layout, lock, keep=keep, quiet=quiet)
+        if kept is not None:
+            return kept
         if item.existing:
             kept = _keep_or_reread_existing(item, playlist, layout, config, force, lock,
                                             **kwargs)
+            if kept is not None:
+                return kept
+        if not force and item.shared_from is None and (
+            own_media(layout, playlist_id, item.id) is None
+        ):
+            # About to fetch media: a last look for a copy that arrived.
+            annotate([item], cached_index(layout)[1], layout, playlist_id)
+            kept = _reference_shared(item, playlist, layout, lock, keep=keep, quiet=quiet)
             if kept is not None:
                 return kept
         browser = config.age_gate_browser if item.signed_in and config.age_gate_browser else None
@@ -927,8 +980,9 @@ def download_probe(
     # Where each video already is in the library, as of now: the review's
     # view may be stale.  Videos another job was queued to fetch stay marked
     # until a copy shows up.
+    annotated_at, index = fresh_index(layout)
     annotate(
-        probe.items, MediaIndex.build(layout), layout, playlist_id,
+        probe.items, index, layout, playlist_id,
         queued=frozenset(i.id for i in probe.items if i.queued_elsewhere),
     )
     policy = quality if quality is not None else playlist_options.get("quality")
@@ -1080,6 +1134,7 @@ def download_probe(
                 preserve_audio=bool(preserve_audio),
                 refresh_existing=refresh_existing,
                 refresh_shared=refresh_shared,
+                annotated_at=annotated_at,
                 upgrade=upgrade,
                 max_height=max_height or None,
             )
@@ -1198,26 +1253,19 @@ def download_probe(
     return FetchResult(pdir, playlist_doc, items, total)
 
 
-def _own_media(layout: LibraryLayout, playlist_id: str, video_id: str) -> Path | None:
-    try:
-        return find_media(layout, video_directory(layout, playlist_id, video_id))
-    except (OSError, ValueError):
-        return None
-
-
 def media_lookup(
     layout: LibraryLayout, queued: frozenset[str] = frozenset()
 ) -> Callable[[str, str], bool]:
     """``have(playlist_id, video_id)`` for :func:`probe_playlist`: whether
     the video's media is already in ``layout``'s library, in this playlist
     or another, or ``queued`` for another job to fetch."""
-    index = MediaIndex.build(layout)
+    index = fresh_index(layout)[1]
 
     def have(playlist_id: str, video_id: str) -> bool:
         return (
             video_id in queued
             or index.find(video_id) is not None
-            or _own_media(layout, playlist_id, video_id) is not None
+            or own_media(layout, playlist_id, video_id) is not None
         )
 
     return have
@@ -1237,10 +1285,10 @@ def upgrade_lookup(layout: LibraryLayout, max_height: int | None) -> Callable[[s
     video only in another playlist counts by that copy's height."""
     if not max_height:
         return lambda playlist_id, video_id: False
-    index = MediaIndex.build(layout)
+    index = fresh_index(layout)[1]
 
     def have(playlist_id: str, video_id: str) -> bool:
-        if _own_media(layout, playlist_id, video_id) is not None:
+        if own_media(layout, playlist_id, video_id) is not None:
             height = _stored_height(video_directory(layout, playlist_id, video_id))
         else:
             copy = index.find(video_id)

@@ -116,3 +116,19 @@ def test_copy_video_meta_keeps_ref_and_sets_playlist(layout: LibraryLayout, tmp_
     assert read_json(dest / "meta.json") == meta
     assert not (dest / "audio").exists()
     assert not (dest / "junk.part").exists()
+
+
+def test_cached_index_is_rescanned_only_after_a_bump(layout: LibraryLayout):
+    from ytop.yt import shared
+
+    _, first = shared.cached_index(layout)
+    assert shared.cached_index(layout)[1] is first
+    add_playlist(layout, PL2, "Second", [("vidN", "New")])
+    assert shared.cached_index(layout)[1].find("vidN") is None  # no bump yet
+
+    before = shared.generation(layout.root)
+    shared.bump(layout.root)
+    assert shared.generation(layout.root) == before + 1
+    generation, rebuilt = shared.cached_index(layout)
+    assert generation == before + 1
+    assert rebuilt is not first and rebuilt.find("vidN") is not None

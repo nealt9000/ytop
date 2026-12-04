@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -223,7 +222,9 @@ def test_refresh_all_reads_shared_without_downloading(tmp_path: Path, two_playli
 
 def _run_two_jobs(tmp_path: Path, two_playlists, monkeypatch, *, fail_first: bool):
     """PL1 = [vidA, vidS] and PL2 = [vidS, vidB] run at once; PL1's download of
-    vidS is held until PL2 is waiting for it (and then fails, with fail_first)."""
+    vidS is held until PL2 reaches it (and then fails, with fail_first).
+    Whether PL2 then blocks on the claim or finds it free, it must not
+    download a copy PL1 published."""
     from ytop.yt import probe as probe_mod
 
     calls, state, _ = two_playlists
@@ -278,7 +279,6 @@ def _run_two_jobs(tmp_path: Path, two_playlists, monkeypatch, *, fail_first: boo
     second = threading.Thread(target=job, args=("PL2",))
     second.start()
     assert waiting.wait(10)
-    time.sleep(0.3)  # let PL2 block on the claim
     release.set()
     first.join(20)
     second.join(20)
@@ -319,3 +319,59 @@ def test_waiting_for_a_claim_can_be_cancelled(tmp_path: Path):
     with shared_mod.claim(tmp_path, "vidS") as waited:
         assert waited is False
     assert shared_mod._CLAIMS == {}
+
+
+def test_copy_published_after_job_started_is_referenced(tmp_path: Path, two_playlists):
+    """PL2's download has annotated its items when PL1 publishes vidS; PL2
+    then reaches vidS without waiting on any claim."""
+    calls, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    probe = _review(layout.root, state, "PL2", ["vidB", "vidS"])
+    assert not any(i.existing for i in probe.items)
+
+    def on_download(video_id, template):
+        if video_id == "vidB" and not state.get("pl1_done"):
+            state["pl1_done"] = True
+            _add(layout.root, state, "PL1", ["vidS"])
+
+    state["on_download"] = on_download
+    download_mod.download_probe(probe, Config(), library_root=layout.root, jobs=1)
+
+    assert sorted(calls) == ["vidB", "vidS"]
+    assert (_meta(layout, "PL2", "vidS")["files"]["media"]
+            == _meta(layout, "PL1", "vidS")["files"]["media"])
+
+
+def test_owner_gone_when_writing_reference_downloads_instead(
+    tmp_path: Path, two_playlists, monkeypatch
+):
+    calls, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    _add(layout.root, state, "PL1", ["vidS"])
+    calls.clear()
+    probe = _review(layout.root, state, "PL2", ["vidS"])
+    real_annotate = download_mod.annotate
+    owner_file = find_media(layout, layout.video_meta_dir("PL1", "vidS"))
+
+    def annotate_then_lose_owner(items, *args, **kwargs):
+        real_annotate(items, *args, **kwargs)
+        if owner_file.exists():
+            assert items[0].shared_from is not None
+            owner_file.unlink()  # after download_probe looked, before the reference
+
+    monkeypatch.setattr(download_mod, "annotate", annotate_then_lose_owner)
+    reached: list[object] = []
+    real_write = download_mod._write_reference
+
+    def write_reference(*args, **kwargs):
+        reached.append(real_write(*args, **kwargs))
+        return reached[-1]
+
+    monkeypatch.setattr(download_mod, "_write_reference", write_reference)
+
+    download_mod.download_probe(probe, Config(), library_root=layout.root)
+
+    assert reached and reached[0] is None
+    assert calls == ["vidS"]
+    media = find_media(layout, layout.video_meta_dir("PL2", "vidS"))
+    assert media is not None and media.is_file()

@@ -106,11 +106,61 @@ class MediaIndex:
         return self._copies.get(video_id)
 
 
-def _has_own_media(layout: LibraryLayout, playlist_id: str, video_id: str) -> bool:
+def own_media(layout: LibraryLayout, playlist_id: str, video_id: str) -> Path | None:
+    """The video's media in this playlist, or None (also for unusable ids)."""
     try:
-        return find_media(layout, video_directory(layout, playlist_id, video_id)) is not None
+        return find_media(layout, video_directory(layout, playlist_id, video_id))
     except (OSError, ValueError):
-        return False
+        return None
+
+
+def _root_key(root: Path) -> str:
+    return str(Path(root).expanduser().resolve())
+
+
+# Per library: a count of media publishes and references written by
+# downloads, and the media index built at a given count.  A cached index is
+# reused until the count moves.
+_GENERATIONS: dict[str, int] = {}
+_INDEXES: dict[str, tuple[int, MediaIndex]] = {}
+_GENERATION_LOCK = threading.Lock()
+
+
+def generation(root: Path) -> int:
+    with _GENERATION_LOCK:
+        return _GENERATIONS.get(_root_key(root), 0)
+
+
+def bump(root: Path) -> None:
+    """Note that media was published or a reference written in ``root``'s
+    library, so cached indexes are rebuilt."""
+    key = _root_key(root)
+    with _GENERATION_LOCK:
+        _GENERATIONS[key] = _GENERATIONS.get(key, 0) + 1
+
+
+def fresh_index(layout: LibraryLayout) -> tuple[int, MediaIndex]:
+    """A newly scanned index (cached for :func:`cached_index`) and the
+    generation it was built at."""
+    key = _root_key(layout.root)
+    built_at = generation(layout.root)  # read first: a later bump rebuilds
+    index = MediaIndex.build(layout)
+    with _GENERATION_LOCK:
+        current = _INDEXES.get(key)
+        if current is None or current[0] <= built_at:
+            _INDEXES[key] = (built_at, index)
+    return built_at, index
+
+
+def cached_index(layout: LibraryLayout) -> tuple[int, MediaIndex]:
+    """The library's index, rescanned only if media was published or a
+    reference written since the cached one was built."""
+    with _GENERATION_LOCK:
+        key = _root_key(layout.root)
+        current = _INDEXES.get(key)
+        if current is not None and current[0] == _GENERATIONS.get(key, 0):
+            return current
+    return fresh_index(layout)
 
 
 def annotate(
@@ -126,7 +176,7 @@ def annotate(
     its file, ``queued_elsewhere`` when another job will fetch it."""
     for item in items:
         copy = index.find(item.id)
-        own = _has_own_media(layout, playlist_id, item.id)
+        own = own_media(layout, playlist_id, item.id) is not None
         item.shared_from = copy if copy is not None and not own else None
         item.also_in = tuple(
             title for pid, title in copy.playlists if pid != playlist_id

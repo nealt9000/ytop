@@ -167,7 +167,16 @@
   </label>
   {% endif %}
   {% if not job.upgrade_height %}
-  {% set tier_text = job.suggested_policy if job.suggested_policy|string|first in "0123456789" else "the chosen quality" %}
+  {% set policy_text = job.suggested_policy|string %}
+  {% if policy_text.endswith("p") and policy_text[:-1].isdigit() %}
+    {% set head_text = "at lower quality than " ~ policy_text %}{% set upgrade_text = "Upgrade them to " ~ policy_text %}
+  {% elif policy_text == "native" %}
+    {% set head_text = "at lower quality than Native" %}{% set upgrade_text = "Upgrade them to Native" %}
+  {% elif policy_text == "efficient" %}
+    {% set head_text = "without high-quality audio" %}{% set upgrade_text = "Upgrade them" %}
+  {% else %}
+    {% set head_text = "at lower quality" %}{% set upgrade_text = "Upgrade them" %}
+  {% endif %}
   {% set sq = namespace(rows=[], owners=[]) %}
   {% for item in job.items if item.shared and (item.shared.audio_reason or item.shared.reasons.values()|select|list) %}
     {% set sq.rows = sq.rows + [item] %}
@@ -178,7 +187,7 @@
     <p>
       <span data-shared-quality-count>{{ sq.rows|length }}</span>
       <span data-shared-quality-noun>video{% if sq.rows|length != 1 %}s are{% else %} is{% endif %}</span>
-      already on the stick at lower quality than <span data-shared-tier>{{ tier_text }}</span>:
+      already on the stick <span data-shared-head>{{ head_text }}</span>:
     </p>
     <ul class="shared-list">
       {% for item in sq.rows %}
@@ -194,7 +203,7 @@
     </label>
     <label class="check-row">
       <input type="radio" name="shared_quality" value="upgrade">
-      <span>Upgrade them to <span data-shared-upgrade-tier>{{ tier_text }}</span></span>
+      <span data-shared-upgrade-label>{{ upgrade_text }}</span>
     </label>
     <p class="muted small">Upgrading replaces the one shared file, so <span data-shared-owners>{{ sq.owners|join(", ") }}</span> <span data-shared-owners-verb>{% if sq.owners|length == 1 %}gets{% else %}get{% endif %}</span> it too.</p>
   </div>

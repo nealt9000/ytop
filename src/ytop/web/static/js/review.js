@@ -19,8 +19,18 @@ function join(names) {
   return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
-function tierLabel(policy) {
-  return /^\d+p$/.test(policy) ? policy : "the chosen quality";
+// The notice's head and the upgrade label for the quality choice now ticked.
+function tierWording(policy) {
+  if (/^\d+p$/.test(policy)) {
+    return { head: `at lower quality than ${policy}`, upgrade: `Upgrade them to ${policy}` };
+  }
+  if (policy === "native") {
+    return { head: "at lower quality than Native", upgrade: "Upgrade them to Native" };
+  }
+  if (policy === "efficient") {
+    return { head: "without high-quality audio", upgrade: "Upgrade them" };
+  }
+  return { head: "at lower quality", upgrade: "Upgrade them" };
 }
 
 function setGroup(group, shown) {
@@ -52,11 +62,11 @@ function initQualityGroup(form, group) {
       $("[data-shared-reason]", entry.row).textContent = parts.join(", ");
       if (!owners.includes(entry.owner)) owners.push(entry.owner);
     }
-    const tier = tierLabel(policy);
+    const wording = tierWording(policy);
     $("[data-shared-quality-count]", group).textContent = String(count);
     $("[data-shared-quality-noun]", group).textContent = count === 1 ? "video is" : "videos are";
-    $("[data-shared-tier]", group).textContent = tier;
-    $("[data-shared-upgrade-tier]", group).textContent = tier;
+    $("[data-shared-head]", group).textContent = wording.head;
+    $("[data-shared-upgrade-label]", group).textContent = wording.upgrade;
     $("[data-shared-owners]", group).textContent = join(owners);
     $("[data-shared-owners-verb]", group).textContent = owners.length === 1 ? "gets" : "get";
     setGroup(group, count > 0);

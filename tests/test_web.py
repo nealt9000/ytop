@@ -1177,7 +1177,7 @@ def test_review_page_shows_shared_rows_and_notices(
     # Quality notice: both choices, Keep preselected, rows carry the reasons.
     assert re.search(r'name="shared_quality" value="keep" checked', page)
     assert 'name="shared_quality" value="upgrade"' in page
-    assert "Keep the copies on the stick" in page and "Upgrade them to" in page
+    assert "Keep the copies on the stick" in page and "Upgrade them" in page
     assert "Upgrading replaces the one shared file, so" in page
     assert "data-reasons=" in page and "data-audio-reason=" in page
     # Refresh notice: shown while the tick is on, Skip preselected.
@@ -1186,6 +1186,27 @@ def test_review_page_shows_shared_rows_and_notices(
     assert "2 of these are shared with other playlists" in page
     assert "Skip the shared ones" in page and "Refresh all" in page
     assert "data-shared-refresh hidden" not in page
+
+
+def test_review_page_shared_notice_wording_follows_the_policy(
+    client: TestClient, monkeypatch,
+):
+    rows = [{"existing": True, "shared": _SHARED_480}]
+    native = _ready_job_with_rows(
+        client, monkeypatch, rows, existing_count=1, shared_count=1,
+        suggested_policy="native",
+    )
+    page = client.get(f"/add/{native}").text
+    assert "at lower quality than Native" in page
+    assert "Upgrade them to Native" in page
+    assert "the chosen quality" not in page
+    efficient = _ready_job_with_rows(
+        client, monkeypatch, rows, existing_count=1, shared_count=1,
+        suggested_policy="efficient",
+    )
+    page = client.get(f"/add/{efficient}").text
+    assert "without high-quality audio" in page
+    assert "Upgrade them<" in page
 
 
 def test_review_page_refresh_notice_starts_hidden_without_the_tick(

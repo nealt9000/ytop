@@ -90,8 +90,10 @@ YouTube read raises the bot-flag risk the project has already hit.
 - **Shared file:** any media file referenced by more than one `meta.json`,
   whether it got that way through this feature or a local playlist. An own
   copy can be a shared file (e.g. PL2's entry after its first add). The
-  quality, refresh and replace rules below apply to **shared files**, not only
-  to shared copies. The media index therefore records each file's reference
+  **refresh** and **replace** rules below apply to every shared file. The
+  **quality group** lists only shared copies (videos new to this playlist):
+  own copies keep today's rule that only an upgrade job raises their
+  quality, so a sync never flags a 480p own copy just because it is shared. The media index therefore records each file's reference
   count, and the review rows carry "also in *X*, *Y*" for any shared file.
 
 ### 1. Library-wide lookup
@@ -257,12 +259,14 @@ below), since today they are only tested with local playlists.
 
 ### Crash safety *(design call)*
 
-Build the replace-in-place publish from steps `rename-journal.json` already
-records (renames plus the ref remap a rename implies), so an older ytop that
-finds an interrupted journal still recovers it rather than dropping it via
-`_valid_ops`. Only if that proves impossible (e.g. the extension change can't
-be expressed as renames), add a new journal op behind a journal version bump,
-and note in the plan how an older build behaves on it.
+Renames alone cannot express "point every ref at a new file with a different
+extension" (a rename moves the old file to where the refs go). So the
+replace-in-place publish keeps `rename-journal.json` untouched and writes its
+own small journal, `<meta_root>/.ytopreplace-<id>.json` (`{owner, old, new}`),
+in the pattern of the move journals. Recovery: if `new` exists, repoint
+`old -> new` everywhere and delete the old file; else drop the journal. An
+older ytop ignores the file (dot-names are skipped), so its worst case is two
+referenced copies — wasted space, never a lost or dangling file.
 
 ## Docs
 

@@ -527,3 +527,102 @@ def test_referrer_upgrade_keeps_alternate_audio_beside_owner(
         files = [t["file"] for t in meta["audio_tracks"] if t.get("file")]
         assert files == ["audio/251-1.webm"]
         assert (_audio_home(layout, vdir, meta) / files[0]).is_file()
+
+
+def _es_shared(tmp_path: Path, two_playlists):
+    """PL1 owns vidS (English original, Spanish track 249-1); PL2 references
+    it.  Returns the layout, the config, the item and its 240p format."""
+    calls, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    config = Config(audio_language="es")
+    entry = item(1, "vidS")
+    video_240 = entry.info["formats"][0]
+    entry.info["formats"] = [video_240, EN_ORIGINAL, ES_LOW]
+    state["items"] = [entry]
+    for pl in ("PL1", "PL2"):
+        state["pl"] = pl
+        download_mod.fetch_playlist(pl, config, library_root=layout.root)
+    return layout, config, entry, video_240
+
+
+def _tracks_resolve(layout, pid: str) -> list[str]:
+    from ytop.web.library import _audio_home
+
+    vdir = layout.video_meta_dir(pid, "vidS")
+    meta = _meta(layout, pid, "vidS")
+    files = [t["file"] for t in meta["audio_tracks"] if t.get("file")]
+    for name in files:
+        assert (_audio_home(layout, vdir, meta) / name).is_file(), (pid, name)
+    return files
+
+
+def test_failed_referrer_upgrade_keeps_owner_tracks(tmp_path: Path, two_playlists):
+    """The media fetch fails: the owner's tracks are not replaced, and every
+    track any entry lists is still on disk."""
+    layout, config, entry, video_240 = _es_shared(tmp_path, two_playlists)
+    _, state, _ = two_playlists
+    owner_before = _meta(layout, "PL1", "vidS")
+    entry.info["formats"] = [video_240, EN_ORIGINAL, ES_MEDIUM, TALL]
+
+    def fail_media(video_id, template):
+        if "/audio/" not in template.replace("\\", "/"):
+            raise RuntimeError("network down")
+
+    state["on_download"] = fail_media
+    result = download_mod.fetch_playlist(
+        "PL2", config, library_root=layout.root, upgrade=True, max_height=1080
+    )
+
+    assert [r.status for r in result.items] == ["failed"]
+    owner = _meta(layout, "PL1", "vidS")
+    assert owner["files"]["media"] == owner_before["files"]["media"]
+    assert (layout.video_meta_dir("PL1", "vidS") / "audio" / "249-1.webm").is_file()
+    assert _tracks_resolve(layout, "PL1")  # every listed track is on disk
+    assert _tracks_resolve(layout, "PL2")
+    assert not (layout.video_meta_dir("PL2", "vidS") / "audio").exists()
+
+
+def test_referrer_refresh_lists_added_tracks_everywhere(tmp_path: Path, two_playlists):
+    layout, config, entry, video_240 = _es_shared(tmp_path, two_playlists)
+    entry.info["formats"] = [video_240, EN_ORIGINAL, ES_MEDIUM]
+
+    download_mod.fetch_playlist("PL2", config, library_root=layout.root,
+                                refresh_existing=True)
+
+    owner_audio = layout.video_meta_dir("PL1", "vidS") / "audio"
+    assert sorted(p.name for p in owner_audio.iterdir()) == ["249-1.webm", "251-1.webm"]
+    assert not (layout.video_meta_dir("PL2", "vidS") / "audio").exists()
+    assert _tracks_resolve(layout, "PL1") == _tracks_resolve(layout, "PL2") == [
+        "audio/251-1.webm"
+    ]
+
+
+def test_gather_audio_moves_a_referrers_tracks_to_the_owner(tmp_path: Path):
+    owner, referrer = tmp_path / "owner", tmp_path / "referrer"
+    owner.mkdir()
+    (referrer / "audio").mkdir(parents=True)
+    (referrer / "audio" / "249-1.webm").write_bytes(b"es")
+
+    download_mod._gather_audio(referrer, owner)
+
+    assert (owner / "audio" / "249-1.webm").read_bytes() == b"es"
+    assert not (referrer / "audio").exists()
+
+
+def test_gather_audio_merges_into_the_owners_tracks(tmp_path: Path):
+    owner, referrer = tmp_path / "owner", tmp_path / "referrer"
+    (owner / "audio").mkdir(parents=True)
+    (owner / "audio" / "249-1.webm").write_bytes(b"owner es")
+    (referrer / "audio").mkdir(parents=True)
+    (referrer / "audio" / "249-1.webm").write_bytes(b"referrer es")
+    (referrer / "audio" / "250-2.webm").write_bytes(b"fr")
+    (referrer / "audio" / "251-3.webm.part").write_bytes(b"half")
+
+    download_mod._gather_audio(referrer, owner)
+
+    assert sorted(p.name for p in (owner / "audio").iterdir()) == [
+        "249-1.webm", "250-2.webm",
+    ]
+    assert (owner / "audio" / "249-1.webm").read_bytes() == b"owner es"
+    assert (owner / "audio" / "250-2.webm").read_bytes() == b"fr"
+    assert not (referrer / "audio").exists()

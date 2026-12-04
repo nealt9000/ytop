@@ -310,7 +310,8 @@ def test_redownload_new_extension_leaves_no_orphan(tmp_path):
     assert _media_ref(layout, "PL1", "v1") == "Mix/01 - First.mp4"
 
 
-def test_redownload_keeps_media_referenced_elsewhere(tmp_path):
+def test_redownload_replaces_media_referenced_elsewhere(tmp_path):
+    """The file is shared: both playlists get the new one, none keeps the old."""
     layout = make_library(tmp_path)
     add_playlist(layout, "PL1", "Mix", [("v1", "First")], media=False)
     add_playlist(layout, "local1", "Faves", [("v1", "First")], media=False)
@@ -324,7 +325,8 @@ def test_redownload_keeps_media_referenced_elsewhere(tmp_path):
     final = publish_download(layout, "PL1", "v1", _stage(tmp_path, "b.mp4", b"new"))
 
     assert final == folder / "01 - First.mp4"
-    assert (folder / "01 - First.webm").read_bytes() == b"old"
+    assert not (folder / "01 - First.webm").exists()
+    assert _media_ref(layout, "local1", "v1") == "Mix/01 - First.mp4"
 
 
 def test_recover_moves_orphaned_publish_files(tmp_path):

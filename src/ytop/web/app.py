@@ -2103,10 +2103,13 @@ def create_app(
             else str(raw_preserve) == "1"
         )
         refresh = str(form.get("refresh_existing") or "") == "1"
+        shared_quality = str(form.get("shared_quality") or "keep").strip()
+        refresh_shared = str(form.get("refresh_shared") or "") == "all"
         try:
             app.state.jobs.start_download(
                 job_id, policy=policy, preserve_audio=preserve,
-                refresh_existing=refresh,
+                refresh_existing=refresh, shared_quality=shared_quality,
+                refresh_shared=refresh_shared,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="job not found") from exc

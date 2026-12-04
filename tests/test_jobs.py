@@ -1253,3 +1253,146 @@ def test_a_failed_progress_save_is_written_next_time(tmp_path: Path, monkeypatch
     row = _jobs_on_disk(tmp_path)[job.id]
     assert (row["downloaded"], row["skipped"]) == (1, 1)
     manager.close()
+
+
+def _shared_library(tmp_path: Path) -> Path:
+    """A library whose playlist PL1 ("List PL1") holds vid1 at 480p."""
+    from factories import add_playlist
+    from ytop.yt.metadata import read_json, write_json
+
+    root = lib_root(tmp_path)
+    layout = LibraryLayout(root)
+    add_playlist(layout, "PL1", "List PL1", [("vid1", "First")])
+    meta_path = layout.video_meta_dir("PL1", "vid1") / "meta.json"
+    meta = read_json(meta_path)
+    meta["format"] = {"height": 480}
+    write_json(meta_path, meta)
+    return root
+
+
+def _probe_honouring_have(extracted: list[str]):
+    """``fake_probe`` that leaves out (and never reads) videos ``have`` knows."""
+    def probe(value, config, **kwargs):
+        have = kwargs.get("have")
+        result = fake_probe(value, config, **{
+            k: v for k, v in kwargs.items() if k not in {"on_item", "have"}
+        })
+        result.playlist["id"] = value  # one playlist per url
+        for item in result.items:
+            if have is not None and have(result.playlist["id"], item.id):
+                item.existing = True
+                item.selection = None
+                item.info = None
+            else:
+                extracted.append(item.id)
+        return result
+    return probe
+
+
+def test_review_marks_shared_copy(tmp_path: Path, monkeypatch):
+    extracted: list[str] = []
+    monkeypatch.setattr(
+        jobs_module, "probe_playlist", _probe_honouring_have(extracted)
+    )
+    manager = JobManager(_shared_library(tmp_path))
+    job = manager.create_probe("PLTESTJOBS00000000000000000001")
+    job = wait_for(manager, job.id, {"ready"})
+    row = next(r for r in job.items if r["id"] == "vid1")
+    assert row["existing"] is True
+    assert row["size"] == 0
+    assert row["shared"]["owner_title"] == "List PL1"
+    assert row["shared"]["height"] == 480
+    assert row["shared"]["audio_reason"] == "standard audio"
+    assert job.existing_count == 1
+    assert job.shared_count == 1
+    other = next(r for r in job.items if r["id"] == "vid2")
+    assert other["shared"] is None and other["queued_elsewhere"] is False
+    manager.close()
+
+
+def test_review_reasons_per_policy(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        jobs_module, "probe_playlist", _probe_honouring_have([])
+    )
+    manager = JobManager(_shared_library(tmp_path))
+    job = manager.create_probe("PLTESTJOBS00000000000000000001")
+    job = wait_for(manager, job.id, {"ready"})
+    reasons = next(r for r in job.items if r["id"] == "vid1")["shared"]["reasons"]
+    assert reasons["1080p"] == "480p"
+    assert reasons["720p"] == "480p"
+    assert reasons["480p"] is None
+    assert reasons["efficient"] is None
+    assert reasons["native"] == "480p"
+    manager.close()
+
+
+def test_review_queued_elsewhere_not_read(tmp_path: Path, monkeypatch):
+    from factories import add_playlist
+
+    extracted: list[str] = []
+    monkeypatch.setattr(
+        jobs_module, "probe_playlist", _probe_honouring_have(extracted)
+    )
+    root = lib_root(tmp_path)
+    manager = JobManager(root)
+    first = manager.create_probe("PLTESTJOBS00000000000000000002")
+    first = wait_for(manager, first.id, {"ready"})
+    extracted.clear()
+    manager._update(first.id, status="queued", items=[
+        {"id": "vid1", "status": "pending"},
+    ])
+    job = manager.create_probe("PLTESTJOBS00000000000000000001")
+    job = wait_for(manager, job.id, {"ready"})
+    assert "vid1" not in extracted
+    row = next(r for r in job.items if r["id"] == "vid1")
+    assert row["queued_elsewhere"] is True
+    assert row["existing"] is True
+    assert job.shared_count == 1
+    manager.close()
+
+
+def _recording_download(seen: dict):
+    def fake_download(probe, config, *, on_item_done=None, **kwargs):
+        seen.update(kwargs)
+        return FetchResult(Path("."), probe.playlist, [], total_bytes=0)
+    return fake_download
+
+
+def test_start_download_passes_shared_choices(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(jobs_module, "probe_playlist", fake_probe)
+    seen: dict = {}
+    monkeypatch.setattr(jobs_module, "download_probe", _recording_download(seen))
+    manager = JobManager(lib_root(tmp_path))
+    job = manager.create_probe("PLTESTJOBS00000000000000000001")
+    wait_for(manager, job.id, {"ready"})
+    manager.start_download(job.id, shared_quality="upgrade", refresh_shared=False)
+    job = wait_for(manager, job.id, {"done", "failed"})
+    assert seen["upgrade_shared"] is True
+    assert seen["refresh_shared"] is False
+    assert job.shared_quality == "upgrade"
+    manager.close()
+
+
+def test_start_download_defaults_to_keep_and_skip_shared(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(jobs_module, "probe_playlist", fake_probe)
+    seen: dict = {}
+    monkeypatch.setattr(jobs_module, "download_probe", _recording_download(seen))
+    manager = JobManager(lib_root(tmp_path))
+    job = manager.create_probe("PLTESTJOBS00000000000000000001")
+    wait_for(manager, job.id, {"ready"})
+    manager.start_download(job.id)
+    wait_for(manager, job.id, {"done", "failed"})
+    assert seen["upgrade_shared"] is False
+    assert seen["refresh_shared"] is False
+    manager.close()
+
+
+def test_start_download_rejects_bad_shared_quality(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(jobs_module, "probe_playlist", fake_probe)
+    manager = JobManager(lib_root(tmp_path))
+    job = manager.create_probe("PLTESTJOBS00000000000000000001")
+    wait_for(manager, job.id, {"ready"})
+    with pytest.raises(ValueError):
+        manager.start_download(job.id, shared_quality="bogus")
+    assert manager.get(job.id).status == "ready"
+    manager.close()

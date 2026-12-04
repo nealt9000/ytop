@@ -1170,7 +1170,7 @@ def test_review_page_shows_shared_rows_and_notices(
         existing_count=3, shared_count=2, refresh_existing=True,
     )
     page = client.get(f"/add/{job_id}").text
-    assert "(1 new, 2 already on the stick)" in page
+    assert "(1 new, 1 already downloaded, 2 already on the stick)" in page
     assert "already on the stick · in Road trip · 480p · also in Watch later" in page
     assert "being downloaded by another job" in page
     assert "already downloaded · also in Gym" in page
@@ -1207,6 +1207,17 @@ def test_review_page_shared_notice_wording_follows_the_policy(
     page = client.get(f"/add/{efficient}").text
     assert "without high-quality audio" in page
     assert "Upgrade them<" in page
+
+
+def test_review_header_leaves_out_a_zero_own_count(client: TestClient, monkeypatch):
+    job_id = _ready_job_with_rows(
+        client, monkeypatch,
+        [{"existing": True, "shared": _SHARED_480}, {"existing": False}],
+        existing_count=1, shared_count=1,
+    )
+    page = client.get(f"/add/{job_id}").text
+    assert "(1 new, 1 already on the stick)" in page
+    assert "0 already downloaded" not in page
 
 
 def test_review_page_refresh_notice_starts_hidden_without_the_tick(
@@ -1250,3 +1261,22 @@ def test_upgrade_review_says_which_videos_are_in_other_playlists(
         "they get the upgrade too."
     ) in page
     assert "data-shared-quality" not in page
+
+
+def test_upgrade_review_counts_only_shared_videos_it_reads(
+    client: TestClient, monkeypatch,
+):
+    """A shared file already at the height is not read and not touched."""
+    job_id = _ready_job_with_rows(
+        client, monkeypatch,
+        [{"also_in": ["Road trip"]},
+         {"also_in": ["Gym"], "existing": True},
+         {}],
+        existing_count=1, upgrade_height=1080,
+    )
+    page = client.get(f"/add/{job_id}").text
+    assert (
+        "1 of these is also in other playlists (Road trip); "
+        "they get the upgrade too."
+    ) in page
+    assert "Gym);" not in page

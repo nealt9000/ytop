@@ -469,15 +469,22 @@ refreshes while probing and then shows:
 - a video that is already anywhere in this library (any playlist; other
   libraries are never consulted) is shown as “already on the stick · in
   <playlist>”, left out of the size estimates and referenced rather than read or
-  downloaded again. One another job is still downloading shows “being downloaded
-  by another job”. When a shared video is below the quality or audio choice, a
-  **Keep / Upgrade** notice offers to replace the shared file (Keep is
-  preselected). Upgrading replaces the one shared file, so every playlist that
-  references it gets the new copy; the notice says so (“N of these are also in
-  other playlists (...); they get the upgrade too.”). With the refresh tick on,
-  a **Skip / Refresh all** notice covers the shared ones (Skip is preselected).
-  Refresh and Skip never download media: refresh re-reads details only, and a
-  skipped shared video is still referenced using its stored details;
+  downloaded again. A video that another job is still downloading shows “being
+  downloaded by another job”. The header then counts all three kinds, e.g.
+  “12 videos (9 new, 1 already downloaded, 2 already on the stick)”. When a
+  shared video is below the quality or audio choice, a **Keep / Upgrade**
+  notice offers to replace the shared file (Keep is preselected). Upgrading
+  replaces the one shared file, so every playlist that references it gets the
+  new copy, and the notice says so. An audio-only upgrade never lowers the
+  stored height: with nothing at least that tall on offer, the file is kept.
+  With the refresh tick on, a **Skip / Refresh all** notice covers the shared
+  ones (Skip is preselected). Refresh and Skip never download media: refresh
+  re-reads details only, and a skipped shared video is still referenced using
+  its stored details;
+- an upgrade job reads only the videos stored below its height. When some of
+  those are also in other playlists, a line says so (“N of these are also in
+  other playlists (...); they get the upgrade too.”); shared files already at
+  the height are not read and not counted;
 - a policy choice (**Efficient** or **Native**), an optional **Keep
   high-quality audio** tick for music playlists, then **Download playlist**.
 

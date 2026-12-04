@@ -69,7 +69,7 @@
     <h1>{{ job.title }}</h1>
     <p class="muted">
       {{ job.channel or "Unknown channel" }}
-      <span class="dot">·</span>{{ job.video_count }} video{% if job.video_count != 1 %}s{% endif %}{% if job.shared_count %} ({{ job.video_count - job.existing_count }} new, {{ job.shared_count }} already on the stick){% elif job.existing_count %} ({{ job.video_count - job.existing_count }} new){% endif %}
+      <span class="dot">·</span>{{ job.video_count }} video{% if job.video_count != 1 %}s{% endif %}{% if job.shared_count %} ({{ job.video_count - job.existing_count }} new{% if job.existing_count > job.shared_count %}, {{ job.existing_count - job.shared_count }} already downloaded{% endif %}, {{ job.shared_count }} already on the stick){% elif job.existing_count %} ({{ job.video_count - job.existing_count }} new){% endif %}
       <span class="dot">·</span>{{ job.total_duration|duration }}
       {% if job.library_label %}<span class="dot">·</span> storing on {{ job.library_label }}{% endif %}
     </p>
@@ -104,7 +104,8 @@
   Each one is replaced only if YouTube now offers it taller; the rest of the playlist is left alone.
 </p>
 {% set shared_ns = namespace(count=0, titles=[]) %}
-{% for item in job.items if item.also_in %}
+{# Only the videos this pass reads: shared files already at the height are left alone. #}
+{% for item in job.items if item.also_in and not item.existing %}
   {% set shared_ns.count = shared_ns.count + 1 %}
   {% for title in item.also_in if title not in shared_ns.titles %}{% set _ = shared_ns.titles.append(title) %}{% endfor %}
 {% endfor %}

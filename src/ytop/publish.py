@@ -387,13 +387,20 @@ def _hop_needed(layout: LibraryLayout, ops: list[tuple[Path, Path]]):
 
 
 def _finish_pending(layout: LibraryLayout) -> int:
+    """Finish interrupted shared-file replacements, then a pending rename
+    batch; returns how many of either were completed.
+
+    Every batch runs this first: a replacement left pending would otherwise
+    free its ``old`` name for a later rename, and finishing it after that
+    would repoint and delete the video that took the name."""
+    done = _finish_replacements(layout)
     doc = read_json_document(layout.rename_journal)
     if doc.data is None:
         # Keep an unreadable journal for the owner instead of letting the
         # next batch overwrite it.
         quarantine_document(layout.rename_journal, doc)
-        return 0
-    return _finish_journal(layout, doc.data)
+        return done
+    return done + _finish_journal(layout, doc.data)
 
 
 def _media_ref(meta: dict) -> str | None:
@@ -489,12 +496,11 @@ def _sweep_publish_orphans(layout: LibraryLayout) -> None:
 def recover_rename_journal(layout: LibraryLayout) -> int:
     """Complete any pending rename batch; returns the renames completed.
 
-    First finishes interrupted shared-file replacements, so the new file is
-    referenced before the sweep looks at it; then moves orphaned
-    ``.ytoppublish-*`` files aside. Call it at startup, not while downloads
-    may be publishing.
+    Interrupted shared-file replacements are finished first, so the new file
+    is referenced before the sweep looks at it; then orphaned
+    ``.ytoppublish-*`` files are moved aside. Call it at startup, not while
+    downloads may be publishing.
     """
-    _finish_replacements(layout)
     done = _finish_pending(layout)
     _sweep_publish_orphans(layout)
     return done
@@ -705,6 +711,10 @@ def _complete_replacement(
     return repointed
 
 
+def _same_device(a: Path, b: Path) -> bool:
+    return a.stat().st_dev == b.stat().st_dev
+
+
 @_serialised
 def replace_shared_media(
     layout: LibraryLayout, owner_id: str, old_relative: str, staged: Path
@@ -728,7 +738,7 @@ def replace_shared_media(
     staged = Path(staged)
     token = uuid.uuid4().hex[:8]
     new = folder / f"{PUBLISH_PREFIX}{token}{staged.suffix}"
-    if staged.stat().st_dev != folder.stat().st_dev:
+    if not _same_device(staged, folder):
         # A move across drives is a copy: land it under a scratch name first,
         # so the journalled name only ever holds a complete file.
         landing = folder / f"{PUBLISH_PREFIX}{token}.part"
@@ -756,7 +766,9 @@ def replace_shared_media(
 def _finish_replacements(layout: LibraryLayout) -> int:
     """Finish shared-file replacements an unplugged stick interrupted;
     returns how many were finished.  One whose new file never landed is
-    dropped: the old file and its refs were not touched yet."""
+    dropped: the old file and its refs were not touched yet.  Runs from
+    ``_finish_pending``, so the owner sync below re-enters it; each journal
+    is gone before that sync, so the nested call only sees the others."""
     try:
         journals = sorted(layout.meta_root.glob(f"{REPLACE_JOURNAL_PREFIX}*.json"))
     except OSError:
@@ -764,6 +776,8 @@ def _finish_replacements(layout: LibraryLayout) -> int:
     done = 0
     for journal in journals:
         doc = read_json_document(journal)
+        if doc.status == "missing":
+            continue  # finished by the owner sync of an earlier journal
         if doc.data is None:
             quarantine_document(journal, doc)
             continue

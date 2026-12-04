@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -162,3 +163,79 @@ def test_unshared_publish_unchanged(tmp_path):
     assert not (layout.media_root / OLD).exists()
     assert _media_ref(layout, "PL2", "v2") == "Road trip/01 - Other.webm"
     assert _journals(layout) == []
+
+
+def _pending_replacement(layout: LibraryLayout) -> Path:
+    """A replacement interrupted after its new file landed: refs still old."""
+    new = "Mix/.ytoppublish-0badf00d.mp4"
+    (layout.media_root / new).write_bytes(b"new")
+    journal = layout.meta_root / ".ytopreplace-0badf00d.json"
+    write_json(journal, {"owner": "PL1", "old": OLD, "new": new})
+    return journal
+
+
+def test_a_pending_replacement_is_finished_before_the_next_publish(
+    shared, tmp_path
+):
+    add_playlist(shared, "PL3", "Other", [("v9", "Nine")], media=False)
+    _pending_replacement(shared)
+
+    publish_download(shared, "PL3", "v9", _stage(tmp_path, "nine.webm", b"9"))
+
+    assert _journals(shared) == []
+    assert not (shared.media_root / OLD).exists()
+    assert _media_ref(shared, "PL1", "v1") == "Mix/01 - First.mp4"
+    assert _media_ref(shared, "PL2", "v1") == "Mix/01 - First.mp4"
+    assert _media_ref(shared, "PL3", "v9") == "Other/01 - Nine.webm"
+
+
+def test_a_pending_replacement_is_finished_before_a_sync(shared):
+    _pending_replacement(shared)
+
+    publish.sync_playlist_files(shared, "PL2")
+
+    assert _journals(shared) == []
+    assert _media_ref(shared, "PL2", "v1") == "Mix/01 - First.mp4"
+
+
+def test_a_copy_across_drives_cut_short_leaves_old_refs(
+    shared, tmp_path, monkeypatch
+):
+    real_move = shutil.move
+    calls = {"n": 0}
+
+    def cut_short(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            Path(dst).write_bytes(b"ne")  # half a copy, then the stick goes
+            raise OSError("stick unplugged")
+        return real_move(src, dst)
+
+    monkeypatch.setattr(publish, "_same_device", lambda a, b: False)
+    monkeypatch.setattr(publish.shutil, "move", cut_short)
+    with pytest.raises(OSError):
+        replace_shared_media(shared, "PL1", OLD, _stage(tmp_path, "n.mp4", b"new"))
+
+    assert _journals(shared) == []
+    assert _media_ref(shared, "PL1", "v1") == OLD
+    assert _media_ref(shared, "PL2", "v1") == OLD
+    (part,) = (shared.media_root / "Mix").glob(".ytoppublish-*.part")
+
+    recover_rename_journal(shared)
+
+    assert not part.exists()
+    assert [p.name for p in (shared.cache_dir / "orphans").iterdir()] == [part.name]
+    assert (shared.media_root / OLD).read_bytes().startswith(b"v1")
+    assert _media_ref(shared, "PL2", "v1") == OLD
+
+
+def test_a_copy_across_drives_lands_complete(shared, tmp_path, monkeypatch):
+    monkeypatch.setattr(publish, "_same_device", lambda a, b: False)
+
+    final = replace_shared_media(
+        shared, "PL1", OLD, _stage(tmp_path, "n.mp4", b"new")
+    )
+
+    assert final == shared.media_root / "Mix" / "01 - First.mp4"
+    assert final.read_bytes() == b"new"
+    assert list((shared.media_root / "Mix").glob(".ytoppublish-*")) == []

@@ -1,25 +1,22 @@
-"""A video in two YouTube playlists of one library is stored once.
-
-These describe the wanted behaviour and are marked ``xfail(strict=True)``
-while ytop still downloads a shared video once per playlist: each failure
-documents the gap, and the markers come off with the fix.
-"""
+"""A video in two YouTube playlists of one library is stored once."""
 
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
-from factories import make_library
+from factories import library_set, make_library
 from test_download import fake_network, item  # noqa: F401 - fixture reuse
 from ytop.config import Config
+from ytop.layout import LibraryLayout
+from ytop.web.library import Library
 from ytop.yt import download as download_mod
-
-GAP = pytest.mark.xfail(
-    strict=True, reason="YouTube playlist downloads do not reuse other playlists' media yet"
-)
+from ytop.yt import shared as shared_mod
+from ytop.yt.metadata import find_media
 
 
 @pytest.fixture
@@ -78,26 +75,22 @@ def test_shared_video_lists_in_both_playlists(shared):
     assert [e["id"] for e in doc["entries"]] == ["vidS", "vidB"]
 
 
-@GAP
 def test_shared_video_is_not_downloaded_again(shared):
     _, _, _, calls, _ = shared
     assert calls == ["vidB"]
 
 
-@GAP
 def test_shared_video_is_not_read_from_youtube_again(shared):
     _, _, _, _, extracted = shared
     assert extracted == ["vidB"]
 
 
-@GAP
 def test_shared_video_is_stored_once(shared):
     layout, _, _, _, _ = shared
     names = [p.name for p in _media_files(layout.root)]
     assert len(names) == 3, names  # vidA, vidS, vidB
 
 
-@GAP
 def test_second_playlist_references_the_first_playlists_file(shared):
     _, first, second, _, _ = shared
     owner = json.loads((first.playlist_dir / "videos/vidS/meta.json").read_text())
@@ -105,7 +98,6 @@ def test_second_playlist_references_the_first_playlists_file(shared):
     assert meta["files"]["media"] == owner["files"]["media"]
 
 
-@GAP
 def test_review_counts_a_video_in_another_playlist_as_present(shared):
     layout, _, _, _, _ = shared
     have = download_mod.media_lookup(layout)
@@ -122,3 +114,208 @@ def test_another_library_is_not_consulted(tmp_path: Path, two_playlists):
     _add(two, state, "PL2", ["vidS"])
     assert calls == ["vidS"]
 
+
+
+def _meta(layout, playlist_id: str, video_id: str) -> dict:
+    return json.loads((layout.video_meta_dir(playlist_id, video_id) / "meta.json").read_text())
+
+
+def _review(root: Path, state: dict, pl: str, ids: list[str]):
+    """Probe a playlist the way the web review does (known media not read)."""
+    state["pl"] = pl
+    state["items"] = [item(n, vid) for n, vid in enumerate(ids, 1)]
+    return download_mod.probe_playlist(
+        pl, Config(), cache_root=root,
+        have=download_mod.media_lookup(LibraryLayout(root)),
+    )
+
+
+def test_shared_copy_meta_has_this_playlists_index(shared):
+    layout, _, _, _, _ = shared
+    assert _meta(layout, "PL2", "vidS")["playlist"] == {
+        "id": "PL2", "title": "List PL2", "index": 1,
+    }
+
+
+def test_owner_removed_after_review_downloads_instead(tmp_path: Path, two_playlists):
+    calls, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    _add(layout.root, state, "PL1", ["vidA", "vidS"])
+    calls.clear()
+    probe = _review(layout.root, state, "PL2", ["vidS", "vidB"])
+    shared_mod.annotate(probe.items, shared_mod.MediaIndex.build(layout), layout, "PL2")
+    assert probe.items[0].shared_from is not None
+    owner_file = find_media(layout, layout.video_meta_dir("PL1", "vidS"))
+    owner_file.unlink()
+
+    download_mod.download_probe(probe, Config(), library_root=layout.root)
+
+    assert sorted(calls) == ["vidB", "vidS"]
+    media = find_media(layout, layout.video_meta_dir("PL2", "vidS"))
+    assert media is not None and media.is_file()
+
+
+def test_duplicate_id_in_listing(tmp_path: Path, two_playlists):
+    calls, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    _add(layout.root, state, "PL1", ["vidS"])
+    calls.clear()
+
+    second = _add(layout.root, state, "PL2", ["vidS", "vidS"])
+
+    assert calls == []
+    doc = json.loads((second.playlist_dir / "playlist.json").read_text())
+    assert [e["id"] for e in doc["entries"]] == ["vidS"]
+    assert [p.name for p in layout.video_meta_dir("PL2", "vidS").parent.iterdir()] == ["vidS"]
+    assert len(_media_files(layout.root)) == 1
+
+
+def test_remove_owner_youtube_playlist_hands_file_to_referrer(shared):
+    layout, _, _, _, _ = shared
+    owner_file = find_media(layout, layout.video_meta_dir("PL1", "vidS"))
+    content = owner_file.read_bytes()
+
+    assert Library(library_set(layout)).remove_playlist("PL1")
+
+    media = find_media(layout, layout.video_meta_dir("PL2", "vidS"))
+    assert media is not None and media.read_bytes() == content
+    assert not owner_file.exists()
+    assert len(_media_files(layout.root)) == 2  # vidS, vidB
+
+
+def test_remove_referrer_keeps_owner_file(shared):
+    layout, _, _, _, _ = shared
+    owner_ref = _meta(layout, "PL1", "vidS")["files"]["media"]
+    owner_file = find_media(layout, layout.video_meta_dir("PL1", "vidS"))
+
+    assert Library(library_set(layout)).remove_playlist("PL2")
+
+    assert owner_file.is_file()
+    assert _meta(layout, "PL1", "vidS")["files"]["media"] == owner_ref
+
+
+def _refresh_pl2(tmp_path: Path, two_playlists, refresh_shared: bool) -> None:
+    calls, state, extracted = two_playlists
+    layout = make_library(tmp_path)
+    _add(layout.root, state, "PL1", ["vidA", "vidS"])
+    calls.clear()
+    extracted.clear()
+    probe = _review(layout.root, state, "PL2", ["vidS", "vidB"])
+
+    download_mod.download_probe(
+        probe, Config(), library_root=layout.root,
+        refresh_existing=True, refresh_shared=refresh_shared,
+    )
+
+    assert ("vidS" in extracted) is refresh_shared
+    assert calls == ["vidB"]
+    assert (_meta(layout, "PL2", "vidS")["files"]["media"]
+            == _meta(layout, "PL1", "vidS")["files"]["media"])
+
+
+def test_refresh_skip_shared_does_not_read_them(tmp_path: Path, two_playlists):
+    _refresh_pl2(tmp_path, two_playlists, refresh_shared=False)
+
+
+def test_refresh_all_reads_shared_without_downloading(tmp_path: Path, two_playlists):
+    _refresh_pl2(tmp_path, two_playlists, refresh_shared=True)
+
+
+def _run_two_jobs(tmp_path: Path, two_playlists, monkeypatch, *, fail_first: bool):
+    """PL1 = [vidA, vidS] and PL2 = [vidS, vidB] run at once; PL1's download of
+    vidS is held until PL2 is waiting for it (and then fails, with fail_first)."""
+    from ytop.yt import probe as probe_mod
+
+    calls, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    lists = {"PL1": ["vidA", "vidS"], "PL2": ["vidS", "vidB"]}
+    state["items"] = [item(n, vid) for n, vid in enumerate(["vidA", "vidS", "vidB"], 1)]
+
+    def listing(value, config, limit=None, cache_root=None):
+        entries = [{"id": vid, "title": f"Video {vid}", "duration": 100}
+                   for vid in lists[value]]
+        return value, {"id": value, "title": f"List {value}", "channel": "Channel",
+                       "entries": entries}
+
+    monkeypatch.setattr(probe_mod, "extract_playlist_info", listing)
+
+    in_flight = threading.Event()
+    waiting = threading.Event()
+    release = threading.Event()
+    holder: list[int] = []
+
+    def on_download(video_id, template):
+        if video_id != "vidS":
+            return
+        if not holder:
+            holder.append(threading.get_ident())
+            in_flight.set()
+            assert release.wait(10)
+        if fail_first and holder[0] == threading.get_ident():
+            raise RuntimeError("network down")
+
+    state["on_download"] = on_download
+    real_claim = shared_mod.claim
+
+    def claim(root, video_id, **kwargs):
+        if video_id == "vidS" and in_flight.is_set():
+            waiting.set()
+        return real_claim(root, video_id, **kwargs)
+
+    monkeypatch.setattr(download_mod, "claim", claim)
+
+    results: dict[str, object] = {}
+
+    def job(pl: str) -> None:
+        try:
+            results[pl] = download_mod.fetch_playlist(pl, Config(), library_root=layout.root)
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the asserts
+            results[pl] = exc
+
+    first = threading.Thread(target=job, args=("PL1",))
+    first.start()
+    assert in_flight.wait(10)
+    second = threading.Thread(target=job, args=("PL2",))
+    second.start()
+    assert waiting.wait(10)
+    time.sleep(0.3)  # let PL2 block on the claim
+    release.set()
+    first.join(20)
+    second.join(20)
+    assert not first.is_alive() and not second.is_alive()
+    assert not isinstance(results["PL1"], BaseException), results["PL1"]
+    assert not isinstance(results["PL2"], BaseException), results["PL2"]
+    return layout, calls, results
+
+
+def test_concurrent_jobs_download_shared_video_once(tmp_path, two_playlists, monkeypatch):
+    layout, calls, _ = _run_two_jobs(tmp_path, two_playlists, monkeypatch, fail_first=False)
+
+    assert calls.count("vidS") == 1
+    assert (_meta(layout, "PL2", "vidS")["files"]["media"]
+            == _meta(layout, "PL1", "vidS")["files"]["media"])
+
+
+def test_failed_first_download_lets_waiter_download(tmp_path, two_playlists, monkeypatch):
+    layout, calls, results = _run_two_jobs(
+        tmp_path, two_playlists, monkeypatch, fail_first=True
+    )
+
+    assert calls.count("vidS") == 1
+    statuses = {r.id: r.status for r in results["PL1"].items}
+    assert statuses["vidS"] == "failed"
+    media = find_media(layout, layout.video_meta_dir("PL2", "vidS"))
+    assert media is not None and media.is_file()
+
+
+def test_waiting_for_a_claim_can_be_cancelled(tmp_path: Path):
+    from ytop.yt.probe import JobCancelled
+
+    with shared_mod.claim(tmp_path, "vidS") as waited:
+        assert waited is False
+        with pytest.raises(JobCancelled):
+            with shared_mod.claim(tmp_path, "vidS", cancel=lambda: True):
+                pass
+    with shared_mod.claim(tmp_path, "vidS") as waited:
+        assert waited is False
+    assert shared_mod._CLAIMS == {}

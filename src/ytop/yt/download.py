@@ -67,6 +67,7 @@ from .probe import (
 )
 from .proxies import covering_countries, redact, using_proxy
 from .rawinfo import trim_raw_info
+from .shared import MediaIndex, annotate, below_choice, claim, copy_video_meta
 from .signin import using_signin
 
 
@@ -457,6 +458,50 @@ def _entry(
     }
 
 
+def _listed_title(item: ProbedItem) -> str | None:
+    """The title the playlist listing gave, unless it is a placeholder: the
+    listing names unavailable videos "[Private video]", "[Deleted video]"."""
+    listed = (item.title or "").strip()
+    if not listed or (listed.startswith("[") and listed.endswith("]")):
+        return None
+    return listed
+
+
+def _write_reference(
+    item: ProbedItem,
+    playlist: dict,
+    layout: LibraryLayout,
+    vdir: Path,
+) -> Path | None:
+    """Give this playlist an entry for ``item.shared_from``'s file: the
+    source's details with this playlist's place in them, and the listing's
+    title.  Returns the media, or None (nothing written) if the file went
+    away meanwhile."""
+    copy = item.shared_from
+    assert copy is not None
+    playlist_id = str(playlist.get("id") or "")
+    with PUBLISH_LOCK:
+        if find_media(layout, copy.source_dir) is None:
+            return None
+        shutil.rmtree(vdir, ignore_errors=True)  # a meta left without media
+        meta = copy_video_meta(
+            copy.source_dir, vdir,
+            playlist_id=playlist_id,
+            playlist_title=str(playlist.get("title") or playlist_id),
+            index=item.index,
+        )
+        listed = _listed_title(item)
+        if listed is not None and meta.get("title") != listed:
+            meta["title"] = listed
+            write_json(vdir / "meta.json", meta)
+        media = find_media(layout, vdir)
+        if media is None:
+            shutil.rmtree(vdir, ignore_errors=True)
+            return None
+    refresh_video_quietly(layout, playlist_id, item.id)
+    return media
+
+
 def _keep_existing(
     item: ProbedItem,
     layout: LibraryLayout,
@@ -470,8 +515,7 @@ def _keep_existing(
     """A video already in the library, not re-read from YouTube: keep its
     stored details, taking only a changed title from the playlist listing."""
     listed = (item.title or "").strip()
-    # The listing names unavailable videos "[Private video]", "[Deleted video]".
-    real_title = bool(listed) and not (listed.startswith("[") and listed.endswith("]"))
+    real_title = _listed_title(item) is not None
     stored = read_json(vdir / "meta.json")
     if real_title and stored is not None and stored.get("title") != listed:
         with PUBLISH_LOCK:
@@ -504,19 +548,45 @@ def _process_item(
     config: Config,
     force: bool,
     lock: threading.Lock,
+    *,
+    refresh_shared: bool = True,
     **kwargs,
 ) -> tuple[ItemResult, dict]:
     """Process one item; a video read through a proxy or the age-gate sign-in
     is fetched through it too, because YouTube's stream URLs are bound to the
     IP and session that read them.  Only ``config.age_gate_browser`` is ever
-    used for the sign-in, never the session browser."""
-    if item.existing:
-        kept = _keep_or_reread_existing(item, playlist, layout, config, force, lock, **kwargs)
-        if kept is not None:
-            return kept
-    browser = config.age_gate_browser if item.signed_in and config.age_gate_browser else None
-    with using_proxy(item.proxy), using_signin(browser):
-        return _process_item_body(item, playlist, layout, config, force, lock, **kwargs)
+    used for the sign-in, never the session browser.
+
+    A video whose media is in another playlist of the library
+    (``item.shared_from``) gets a reference to that file instead of a
+    download.  The video id is held for the whole step, so two jobs never
+    fetch it at once; one that had to wait looks again for the other's file.
+    ``refresh_shared=False`` keeps the stored details of shared files on a
+    refresh (``refresh_existing``)."""
+    playlist_id = str(playlist.get("id") or "")
+    with claim(layout.root, item.id, cancel=kwargs.get("cancel")) as waited:
+        if waited or item.queued_elsewhere:
+            annotate([item], MediaIndex.build(layout), layout, playlist_id)
+        refresh = bool(kwargs.get("refresh_existing")) and (
+            refresh_shared or not item.also_in
+        )
+        kwargs["refresh_existing"] = refresh
+        if item.shared_from is not None and _own_media(layout, playlist_id, item.id) is None:
+            vdir = video_directory(layout, playlist_id, item.id)
+            media = _write_reference(item, playlist, layout, vdir)
+            if media is None:
+                item.shared_from = None  # gone since the review: fetch it
+            elif not (force or kwargs.get("upgrade") or item.upgrade_shared or refresh):
+                return _keep_existing(item, layout, playlist_id, vdir, media, lock,
+                                      quiet=bool(kwargs.get("quiet")))
+        if item.existing:
+            kept = _keep_or_reread_existing(item, playlist, layout, config, force, lock,
+                                            **kwargs)
+            if kept is not None:
+                return kept
+        browser = config.age_gate_browser if item.signed_in and config.age_gate_browser else None
+        with using_proxy(item.proxy), using_signin(browser):
+            return _process_item_body(item, playlist, layout, config, force, lock, **kwargs)
 
 
 def _keep_or_reread_existing(
@@ -535,14 +605,14 @@ def _keep_or_reread_existing(
     **_ignored,
 ) -> tuple[ItemResult, dict] | None:
     """A video already downloaded: its kept result, or None after reading it
-    now (a refresh, a forced download, or media gone since the review), as a
-    full analysis would have: through the proxy or sign-in it needs, which
-    ``item`` then records for the download.  A failed read is recorded on
-    ``item`` the way the probe records one."""
+    now (a refresh, a shared-copy upgrade, a forced download, or media gone
+    since the review), as a full analysis would have: through the proxy or
+    sign-in it needs, which ``item`` then records for the download.  A failed
+    read is recorded on ``item`` the way the probe records one."""
     playlist_id = str(playlist.get("id") or "")
     vdir = video_directory(layout, playlist_id, item.id)
     media = None if force else find_media(layout, vdir)
-    if media is not None and not refresh_existing:
+    if media is not None and not (refresh_existing or item.upgrade_shared):
         return _keep_existing(item, layout, playlist_id, vdir, media, lock, quiet=quiet)
     if cancel is not None and cancel():
         raise JobCancelled("cancelled by the user")
@@ -559,6 +629,26 @@ def _keep_or_reread_existing(
         record_failure(item, exc)
     item.existing = False
     return None
+
+
+def _shared_upgrade_wanted(item: ProbedItem, vdir: Path, preserve_audio: bool) -> bool:
+    """Whether YouTube now offers more than the shared file on disk: a taller
+    video, or the high-quality audio the stored copy was made without."""
+    assert item.selection is not None
+    fmt = (read_json(vdir / "meta.json") or {}).get("format") or {}
+    stored = fmt.get("height") if isinstance(fmt.get("height"), int) else None
+    offered = item.selection.video.get("height") or 0
+    if offered > (stored or 0):
+        return True
+    copy = item.shared_from
+    standard_audio = (
+        preserve_audio and copy is not None and not copy.owner_preserve_audio
+    )
+    audio = item.selection.audio
+    return bool(
+        standard_audio and audio is not None
+        and str(fmt.get("audio_id") or "") != str(audio.get("format_id"))
+    )
 
 
 def _process_item_body(
@@ -590,6 +680,15 @@ def _process_item_body(
                 return _keep_existing(item, layout, playlist_id, vdir, media, lock,
                                       quiet=quiet)
             # Taller than what is on disk: replace this video's media only.
+            force = True
+    elif (item.upgrade_shared and not force and not item.error
+          and item.selection is not None):
+        media = find_media(layout, vdir)
+        if media is not None:
+            if not _shared_upgrade_wanted(item, vdir, preserve_audio):
+                return _keep_existing(item, layout, playlist_id, vdir, media, lock,
+                                      quiet=quiet)
+            # Replaces the one shared file, for every playlist using it.
             force = True
     if item.error or item.info is None or item.selection is None:
         media = find_media(layout, vdir)
@@ -769,6 +868,8 @@ def download_probe(
     quality: str | None = None,
     refresh_existing: bool = False,
     upgrade: bool = False,
+    upgrade_shared: bool = False,
+    refresh_shared: bool = True,
     library_root: Path | None = None,
     cancel: Callable[[], bool] | None = None,
     on_item_start: StartCallback | None = None,
@@ -780,7 +881,12 @@ def download_probe(
     ``quality`` (a review choice such as ``"720p"``) is remembered on the
     playlist so the next sync's review starts from it; ``None`` keeps the
     stored choice.  Videos the probe found already downloaded (``existing``)
-    keep their stored details unless ``refresh_existing`` re-reads them.
+    keep their stored details unless ``refresh_existing`` re-reads them
+    (``refresh_shared=False`` leaves out files other playlists use too).
+
+    A video whose media is in another playlist of the library is referenced,
+    not downloaded; ``upgrade_shared`` replaces such a file when it is below
+    the chosen quality and YouTube offers more.
     """
     lock = threading.Lock()
     if library_root is None:
@@ -817,6 +923,21 @@ def download_probe(
     playlist_options["preserve_audio"] = bool(preserve_audio)
     if quality is not None:
         playlist_options["quality"] = str(quality)
+
+    # Where each video already is in the library, as of now: the review's
+    # view may be stale.  Videos another job was queued to fetch stay marked
+    # until a copy shows up.
+    annotate(
+        probe.items, MediaIndex.build(layout), layout, playlist_id,
+        queued=frozenset(i.id for i in probe.items if i.queued_elsewhere),
+    )
+    policy = quality if quality is not None else playlist_options.get("quality")
+    for item in probe.items:
+        # An upgrade job's own rule decides upgrades there.
+        item.upgrade_shared = bool(
+            upgrade_shared and not upgrade and item.shared_from is not None
+            and below_choice(item.shared_from, policy, bool(preserve_audio))
+        )
 
     # Apply the requested policy to the whole playlist before writing bytes.
     if target_mb_per_hour and target_mb_per_hour > 0:
@@ -958,6 +1079,7 @@ def download_probe(
                 fetch_transcripts=fetch_transcripts,
                 preserve_audio=bool(preserve_audio),
                 refresh_existing=refresh_existing,
+                refresh_shared=refresh_shared,
                 upgrade=upgrade,
                 max_height=max_height or None,
             )
@@ -1076,15 +1198,27 @@ def download_probe(
     return FetchResult(pdir, playlist_doc, items, total)
 
 
-def media_lookup(layout: LibraryLayout) -> Callable[[str, str], bool]:
+def _own_media(layout: LibraryLayout, playlist_id: str, video_id: str) -> Path | None:
+    try:
+        return find_media(layout, video_directory(layout, playlist_id, video_id))
+    except (OSError, ValueError):
+        return None
+
+
+def media_lookup(
+    layout: LibraryLayout, queued: frozenset[str] = frozenset()
+) -> Callable[[str, str], bool]:
     """``have(playlist_id, video_id)`` for :func:`probe_playlist`: whether
-    the video's media is already in ``layout``'s library."""
+    the video's media is already in ``layout``'s library, in this playlist
+    or another, or ``queued`` for another job to fetch."""
+    index = MediaIndex.build(layout)
 
     def have(playlist_id: str, video_id: str) -> bool:
-        try:
-            return find_media(layout, video_directory(layout, playlist_id, video_id)) is not None
-        except (OSError, ValueError):
-            return False
+        return (
+            video_id in queued
+            or index.find(video_id) is not None
+            or _own_media(layout, playlist_id, video_id) is not None
+        )
 
     return have
 
@@ -1099,13 +1233,20 @@ def _stored_height(vdir: Path) -> int | None:
 def upgrade_lookup(layout: LibraryLayout, max_height: int | None) -> Callable[[str, str], bool]:
     """``have`` for an upgrade: videos already at or above ``max_height``
     count as done and are not read again.  Without a cap every downloaded
-    video is read, since only YouTube knows whether more is on offer."""
-    present = media_lookup(layout)
+    video is read, since only YouTube knows whether more is on offer.  A
+    video only in another playlist counts by that copy's height."""
+    if not max_height:
+        return lambda playlist_id, video_id: False
+    index = MediaIndex.build(layout)
 
     def have(playlist_id: str, video_id: str) -> bool:
-        if not max_height or not present(playlist_id, video_id):
-            return False
-        height = _stored_height(video_directory(layout, playlist_id, video_id))
+        if _own_media(layout, playlist_id, video_id) is not None:
+            height = _stored_height(video_directory(layout, playlist_id, video_id))
+        else:
+            copy = index.find(video_id)
+            if copy is None:
+                return False
+            height = copy.height
         return height is not None and height >= max_height
 
     return have
@@ -1187,7 +1328,9 @@ def fetch_playlist(
         fetch_transcripts=fetch_transcripts,
         preserve_audio=preserve_audio,
         refresh_existing=refresh_existing,
+        refresh_shared=True,
         upgrade=upgrade,
+        upgrade_shared=False,  # no review here to choose it
         library_root=library_root,
         cancel=cancel,
         on_item_start=on_item_start,

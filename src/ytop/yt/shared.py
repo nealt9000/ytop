@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import re
 import shutil
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from ytop.layout import LibraryLayout
 from ytop.publish import iter_video_metas
-from ytop.yt.metadata import find_media, read_json, write_json
+from ytop.yt.metadata import find_media, read_json, video_directory, write_json
+from ytop.yt.probe import JobCancelled, ProbedItem
 
 _TIER = re.compile(r"^(\d+)p$")
 
@@ -100,6 +104,71 @@ class MediaIndex:
 
     def find(self, video_id: str) -> SharedCopy | None:
         return self._copies.get(video_id)
+
+
+def _has_own_media(layout: LibraryLayout, playlist_id: str, video_id: str) -> bool:
+    try:
+        return find_media(layout, video_directory(layout, playlist_id, video_id)) is not None
+    except (OSError, ValueError):
+        return False
+
+
+def annotate(
+    items: list[ProbedItem],
+    index: MediaIndex,
+    layout: LibraryLayout,
+    playlist_id: str,
+    *,
+    queued: frozenset[str] = frozenset(),
+) -> None:
+    """Mark each item's place in the library: ``shared_from`` when its media
+    is only in other playlists, ``also_in`` naming the other playlists using
+    its file, ``queued_elsewhere`` when another job will fetch it."""
+    for item in items:
+        copy = index.find(item.id)
+        own = _has_own_media(layout, playlist_id, item.id)
+        item.shared_from = copy if copy is not None and not own else None
+        item.also_in = tuple(
+            title for pid, title in copy.playlists if pid != playlist_id
+        ) if copy is not None else ()
+        item.queued_elsewhere = item.id in queued and copy is None and not own
+
+
+# (resolved library root, video id) -> [lock, holders]: one download and
+# publish of a video at a time per library, across jobs.
+_CLAIMS: dict[tuple[str, str], list] = {}
+_CLAIMS_LOCK = threading.Lock()
+
+
+@contextmanager
+def claim(
+    root: Path,
+    video_id: str,
+    *,
+    cancel: Callable[[], bool] | None = None,
+) -> Iterator[bool]:
+    """Hold ``video_id`` of the library at ``root`` while it is fetched and
+    published; yields True when another job held it first (its result
+    should then be looked for before fetching)."""
+    key = (str(Path(root).expanduser().resolve()), video_id)
+    with _CLAIMS_LOCK:
+        entry = _CLAIMS.setdefault(key, [threading.Lock(), 0])
+        entry[1] += 1
+    lock: threading.Lock = entry[0]
+    try:
+        waited = not lock.acquire(blocking=False)
+        while waited and not lock.acquire(timeout=0.5):
+            if cancel is not None and cancel():
+                raise JobCancelled("cancelled by the user")
+        try:
+            yield waited
+        finally:
+            lock.release()
+    finally:
+        with _CLAIMS_LOCK:
+            entry[1] -= 1
+            if entry[1] == 0:
+                _CLAIMS.pop(key, None)
 
 
 def below_choice(copy: SharedCopy, policy: str | None, preserve_audio: bool) -> str | None:

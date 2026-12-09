@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import threading
 import time
@@ -431,6 +432,132 @@ def test_no_idle_exit_outside_portable_mode(tmp_path):
         now[0] = 10_000.0
         time.sleep(0.1)
         assert app.state.server.should_exit is False
+
+
+# -- closed vs paused tabs ---------------------------------------------------
+def _portable(tmp_path, monkeypatch, now, **kwargs):
+    syncs: list[bool] = []
+    monkeypatch.setattr(app_module, "_sync_filesystems", lambda: syncs.append(True))
+    kwargs.setdefault("idle_timeout_s", 10_800.0)
+    kwargs.setdefault("closed_grace_s", 90.0)
+    kwargs.setdefault("quiet_flush_s", 60.0)
+    app, _home, libs = _app(
+        tmp_path, portable=True, clock=lambda: now[0], idle_check_s=0.01, **kwargs,
+    )
+    return app, libs, syncs
+
+
+def test_page_closed_endpoint(tmp_path):
+    now = [1000.0]
+    app, _home, _libs = _app(tmp_path, clock=lambda: now[0])
+    with TestClient(app) as client:
+        assert app.state.page_closed_at is None
+        now[0] = 1500.0
+        assert client.post("/api/page-closed").status_code == 204
+        assert app.state.page_closed_at == 1500.0
+
+
+def test_exit_soon_after_page_closed(tmp_path, monkeypatch):
+    now = [0.0]
+    app, _libs, _syncs = _portable(tmp_path, monkeypatch, now)
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 10.0
+        client.post("/api/page-closed")
+        now[0] = 85.0  # 85 s silent: inside the 90 s grace
+        time.sleep(0.1)
+        assert app.state.server.should_exit is False
+        now[0] = 101.0
+        assert _wait_for(lambda: app.state.server.should_exit is True)
+
+
+def test_close_then_new_page_beat_cancels_close(tmp_path, monkeypatch):
+    """A reload or a click to another page: the old page says it closed,
+    then the new page beats at once. That is not a closed tab."""
+    now = [0.0]
+    app, _libs, _syncs = _portable(tmp_path, monkeypatch, now)
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 10.0
+        client.post("/api/page-closed")
+        now[0] = 11.0
+        client.post("/api/heartbeat")
+        now[0] = 211.0
+        time.sleep(0.1)
+        assert app.state.server.should_exit is False
+        now[0] = 11.0 + 10_801.0
+        assert _wait_for(lambda: app.state.server.should_exit is True)
+
+
+def test_close_signal_with_another_tab_beating(tmp_path, monkeypatch):
+    now = [0.0]
+    app, _libs, _syncs = _portable(tmp_path, monkeypatch, now)
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 10.0
+        client.post("/api/page-closed")
+        for beat in range(30, 330, 30):
+            now[0] = float(beat)
+            client.post("/api/heartbeat")
+            time.sleep(0.03)
+            assert app.state.server.should_exit is False
+
+
+def test_paused_tab_survives_until_long_timeout(tmp_path, monkeypatch):
+    assert app_module.IDLE_TIMEOUT_S == 10_800.0
+    assert app_module.CLOSED_GRACE_S == 90.0
+    assert app_module.QUIET_FLUSH_S == 60.0
+    now = [0.0]
+    syncs: list[bool] = []
+    monkeypatch.setattr(app_module, "_sync_filesystems", lambda: syncs.append(True))
+    app, _home, _libs = _app(
+        tmp_path, portable=True, clock=lambda: now[0], idle_check_s=0.01,
+    )
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 3600.0
+        time.sleep(0.1)
+        assert app.state.server.should_exit is False
+        now[0] = 10_801.0
+        assert _wait_for(lambda: app.state.server.should_exit is True)
+
+
+def test_quiet_flush_once_per_quiet_spell(tmp_path, monkeypatch):
+    now = [0.0]
+    app, _libs, syncs = _portable(tmp_path, monkeypatch, now)
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 30.0
+        time.sleep(0.1)
+        assert app.state.quiet_flushes == 0
+        now[0] = 61.0
+        assert _wait_for(lambda: app.state.quiet_flushes == 1)
+        assert syncs
+        now[0] = 65.0
+        time.sleep(0.1)
+        assert app.state.quiet_flushes == 1
+        now[0] = 70.0
+        client.post("/api/heartbeat")
+        now[0] = 140.0
+        assert _wait_for(lambda: app.state.quiet_flushes == 2)
+        assert app.state.server.should_exit is False
+
+
+def test_quiet_flush_rearms_after_a_job(tmp_path, monkeypatch):
+    """A download that ran during a quiet spell wrote to the stick: once it
+    ends, flush again even though no page has beaten."""
+    now = [0.0]
+    app, libs, _syncs = _portable(tmp_path, monkeypatch, now)
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 61.0
+        assert _wait_for(lambda: app.state.quiet_flushes == 1)
+        job = _add_job(app, libs.default().id)
+        time.sleep(0.1)
+        assert app.state.quiet_flushes == 1
+        with app.state.jobs._lock:
+            app.state.jobs._jobs[job.id].status = "done"
+        assert _wait_for(lambda: app.state.quiet_flushes == 2)
 
 
 # -- running-from banner -----------------------------------------------------
@@ -971,6 +1098,36 @@ def test_heartbeat_ignores_visibility_and_quit_text_is_honest():
     assert "add the playlist again" in js
 
 
+def test_page_sends_close_signal_except_into_bfcache():
+    js = (app_module.STATIC_DIR / "js" / "lifecycle.js").read_text()
+    assert 'addEventListener("pagehide"' in js
+    # A page kept for Back/Forward may come back: it has not closed.
+    assert "event.persisted" in js
+    assert '"/api/page-closed"' in js
+    assert js.count("keepalive: true") >= 2
+
+
+def test_failed_heartbeat_shows_stopped_banner(tmp_path):
+    js = (app_module.STATIC_DIR / "js" / "lifecycle.js").read_text()
+    assert "#server-stopped" in js
+    app, _home, _libs = _app(tmp_path, portable=True)
+    with TestClient(app) as client:
+        html = client.get("/").text
+    banner = re.search(r'<div[^>]*id="server-stopped"[^>]*>(.*?)</div>', html, re.S)
+    assert banner, "stopped banner missing"
+    assert " hidden" in banner.group(0)
+    assert (
+        "YTOP has stopped. Start it from the stick again, then reload this page."
+        in " ".join(banner.group(1).split())
+    )
+
+
+def test_no_stopped_banner_outside_portable(tmp_path):
+    app, _home, _libs = _app(tmp_path)
+    with TestClient(app) as client:
+        assert 'id="server-stopped"' not in client.get("/").text
+
+
 def test_stale_tab_reloads_when_its_token_is_refused(tmp_path):
     """A tab left open from an earlier YTOP run holds that run's CSRF token;
     the new server refuses its heartbeat (403), so the page reloads to get
@@ -981,3 +1138,12 @@ def test_stale_tab_reloads_when_its_token_is_refused(tmp_path):
     assert "mayReloadStaleTab()" in js  # never a reload loop
     # Only a refused token means a stale tab; any other 403 (origin, cross-site) must not reload.
     assert "CSRF token" in js
+
+
+def test_closing_page_never_beats_after_its_close_signal():
+    """Closing a tab fires pagehide, then visibilitychange (hidden): a beat
+    sent then would land after the close signal and cancel it, turning the
+    90 s exit into 3 h. A page that is leaving never beats."""
+    js = (app_module.STATIC_DIR / "js" / "lifecycle.js").read_text()
+    body = js.split("function heartbeat() {", 1)[1]
+    assert body.lstrip().startswith("if (leaving) return;")

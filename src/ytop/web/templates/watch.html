@@ -3,6 +3,14 @@
 {% block body_class %}watch-body{% endblock %}
 {% block content %}
 <div class="watch-layout">
+  <script>
+    // Before first paint, so a remembered theater mode never jumps.
+    try {
+      if (localStorage.getItem("ytop.theater") === "1") {
+        document.currentScript.parentElement.classList.add("theater");
+      }
+    } catch (error) { /* no storage: default layout */ }
+  </script>
   <section class="watch-main">
     <div class="player-wrap" id="player-wrap">
       {% if video.has_media %}
@@ -148,6 +156,8 @@
         <input type="checkbox" id="autoplay-toggle" {% if autoplay %}checked{% endif %}>
         <span>Autoplay next</span>
       </label>
+      <button type="button" class="btn ghost" id="theater-toggle" aria-pressed="false"
+              title="Theater mode: the playlist moves below the player (t)">Theater</button>
       <span class="watch-progress muted tiny" id="watch-progress"></span>
     </div>
 

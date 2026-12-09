@@ -551,6 +551,14 @@ pre code { background: none; padding: 0; }
 .transcript-source { margin-top: 8px; }
 
 .watch-side { position: sticky; top: 74px; }
+/* Theater: one column at any width, the player as wide as the window allows
+   but short enough that its controls stay on screen. */
+.watch-layout.theater { grid-template-columns: minmax(0, 1fr); }
+.page:has(> .watch-layout.theater) { max-width: none; }
+.watch-layout.theater .watch-side { position: static; }
+.watch-layout.theater .queue { max-height: 420px; }
+.watch-layout.theater .player-wrap:not(:fullscreen) video { max-height: calc(100vh - 160px); }
+#theater-toggle[aria-pressed="true"] { background: var(--surface-2); }
 .queue-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
 .queue-head h2 { font-size: 1rem; }
 .queue { list-style: none; margin: 0; padding: 0; max-height: calc(100vh - 150px); overflow-y: auto; }

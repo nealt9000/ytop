@@ -1,6 +1,6 @@
 import { $, parseWatchData } from "./js/core.js";
 import { initNav, initAddMenu, initDialogs, initTabs } from "./js/ui.js";
-import { initPlayer } from "./js/player.js";
+import { initPlayer, initTheater } from "./js/player.js";
 import {
   initQueue,
   initReorder,
@@ -27,6 +27,7 @@ function init() {
   initBrowse();
   initPlaylistFilter();
   initPlayer(data);
+  initTheater();
   initQueue();
   initLiveRefresh();
   initDownloadsLive();

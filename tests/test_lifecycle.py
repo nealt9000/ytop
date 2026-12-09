@@ -433,6 +433,132 @@ def test_no_idle_exit_outside_portable_mode(tmp_path):
         assert app.state.server.should_exit is False
 
 
+# -- closed vs paused tabs ---------------------------------------------------
+def _portable(tmp_path, monkeypatch, now, **kwargs):
+    syncs: list[bool] = []
+    monkeypatch.setattr(app_module, "_sync_filesystems", lambda: syncs.append(True))
+    kwargs.setdefault("idle_timeout_s", 10_800.0)
+    kwargs.setdefault("closed_grace_s", 90.0)
+    kwargs.setdefault("quiet_flush_s", 60.0)
+    app, _home, libs = _app(
+        tmp_path, portable=True, clock=lambda: now[0], idle_check_s=0.01, **kwargs,
+    )
+    return app, libs, syncs
+
+
+def test_page_closed_endpoint(tmp_path):
+    now = [1000.0]
+    app, _home, _libs = _app(tmp_path, clock=lambda: now[0])
+    with TestClient(app) as client:
+        assert app.state.page_closed_at is None
+        now[0] = 1500.0
+        assert client.post("/api/page-closed").status_code == 204
+        assert app.state.page_closed_at == 1500.0
+
+
+def test_exit_soon_after_page_closed(tmp_path, monkeypatch):
+    now = [0.0]
+    app, _libs, _syncs = _portable(tmp_path, monkeypatch, now)
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 10.0
+        client.post("/api/page-closed")
+        now[0] = 85.0  # 85 s silent: inside the 90 s grace
+        time.sleep(0.1)
+        assert app.state.server.should_exit is False
+        now[0] = 101.0
+        assert _wait_for(lambda: app.state.server.should_exit is True)
+
+
+def test_close_then_new_page_beat_cancels_close(tmp_path, monkeypatch):
+    """A reload or a click to another page: the old page says it closed,
+    then the new page beats at once. That is not a closed tab."""
+    now = [0.0]
+    app, _libs, _syncs = _portable(tmp_path, monkeypatch, now)
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 10.0
+        client.post("/api/page-closed")
+        now[0] = 11.0
+        client.post("/api/heartbeat")
+        now[0] = 211.0
+        time.sleep(0.1)
+        assert app.state.server.should_exit is False
+        now[0] = 11.0 + 10_801.0
+        assert _wait_for(lambda: app.state.server.should_exit is True)
+
+
+def test_close_signal_with_another_tab_beating(tmp_path, monkeypatch):
+    now = [0.0]
+    app, _libs, _syncs = _portable(tmp_path, monkeypatch, now)
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 10.0
+        client.post("/api/page-closed")
+        for beat in range(30, 330, 30):
+            now[0] = float(beat)
+            client.post("/api/heartbeat")
+            time.sleep(0.03)
+            assert app.state.server.should_exit is False
+
+
+def test_paused_tab_survives_until_long_timeout(tmp_path, monkeypatch):
+    assert app_module.IDLE_TIMEOUT_S == 10_800.0
+    assert app_module.CLOSED_GRACE_S == 90.0
+    assert app_module.QUIET_FLUSH_S == 60.0
+    now = [0.0]
+    syncs: list[bool] = []
+    monkeypatch.setattr(app_module, "_sync_filesystems", lambda: syncs.append(True))
+    app, _home, _libs = _app(
+        tmp_path, portable=True, clock=lambda: now[0], idle_check_s=0.01,
+    )
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 3600.0
+        time.sleep(0.1)
+        assert app.state.server.should_exit is False
+        now[0] = 10_801.0
+        assert _wait_for(lambda: app.state.server.should_exit is True)
+
+
+def test_quiet_flush_once_per_quiet_spell(tmp_path, monkeypatch):
+    now = [0.0]
+    app, _libs, syncs = _portable(tmp_path, monkeypatch, now)
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 30.0
+        time.sleep(0.1)
+        assert app.state.quiet_flushes == 0
+        now[0] = 61.0
+        assert _wait_for(lambda: app.state.quiet_flushes == 1)
+        assert syncs
+        now[0] = 65.0
+        time.sleep(0.1)
+        assert app.state.quiet_flushes == 1
+        now[0] = 70.0
+        client.post("/api/heartbeat")
+        now[0] = 140.0
+        assert _wait_for(lambda: app.state.quiet_flushes == 2)
+        assert app.state.server.should_exit is False
+
+
+def test_quiet_flush_rearms_after_a_job(tmp_path, monkeypatch):
+    """A download that ran during a quiet spell wrote to the stick: once it
+    ends, flush again even though no page has beaten."""
+    now = [0.0]
+    app, libs, _syncs = _portable(tmp_path, monkeypatch, now)
+    with TestClient(app) as client:
+        client.post("/api/heartbeat")
+        now[0] = 61.0
+        assert _wait_for(lambda: app.state.quiet_flushes == 1)
+        job = _add_job(app, libs.default().id)
+        time.sleep(0.1)
+        assert app.state.quiet_flushes == 1
+        with app.state.jobs._lock:
+            app.state.jobs._jobs[job.id].status = "done"
+        assert _wait_for(lambda: app.state.quiet_flushes == 2)
+
+
 # -- running-from banner -----------------------------------------------------
 def test_portable_banner_and_quit_item(tmp_path, monkeypatch):
     stick = tmp_path / "stick"

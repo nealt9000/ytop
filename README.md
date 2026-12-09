@@ -165,8 +165,11 @@ If a start is slow, that line says which part.
 - Launching a second stick while one is running just opens the browser on the
   running copy, which sees both libraries.
 - **Quit** in the app stops YTOP and says when it is safe to unplug. Closing
-  the launcher window stops it too. It also quits on its own about five minutes after the
-  last browser tab closes, unless a download or copy is still running.
+  the launcher window stops it too. It also quits on its own a minute or two after the
+  last browser tab closes, unless a download or copy is still running. A
+  tab the browser has paused (a sleeping laptop, a long-hidden tab) keeps it
+  running for up to three hours; meanwhile everything is written out to the
+  stick, so unplugging is as safe as after Quit.
 - If you pull a stick out while it is in use, YTOP keeps running and that
   library goes offline. Downloads to it pause. Plug it back in and it is
   checked and shown again.

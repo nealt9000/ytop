@@ -152,8 +152,17 @@ def offer_label(value: str | None) -> str:
 # The unfiltered Videos page shows at most this many; a tag, category or
 # channel narrows it.
 UNFILTERED_VIDEO_LIMIT = 500
-IDLE_TIMEOUT_S = 300.0
+# Portable mode: a page that stops beating without saying it closed is
+# taken as paused (laptop asleep, browser froze a background tab) and the
+# server waits ``IDLE_TIMEOUT_S``; after a page said it closed and nothing
+# beat since, it waits only ``CLOSED_GRACE_S`` (a reload or a click to
+# another page beats again well inside it).
+IDLE_TIMEOUT_S = 3 * 3600.0
+CLOSED_GRACE_S = 90.0
 IDLE_CHECK_S = 30.0
+# Silent this long with no job running: flush every library to its drive
+# once, so pulling the stick while the server waits is as safe as after Quit.
+QUIET_FLUSH_S = 60.0
 # How long a second Quit waits for a flush already under way.
 QUIT_FLUSH_WAIT_S = 120.0
 # How long an installed app update waits for its page to show the result
@@ -331,6 +340,8 @@ def create_app(
     clock: Callable[[], float] = time.monotonic,
     idle_timeout_s: float = IDLE_TIMEOUT_S,
     idle_check_s: float = IDLE_CHECK_S,
+    closed_grace_s: float = CLOSED_GRACE_S,
+    quiet_flush_s: float = QUIET_FLUSH_S,
     startup: StartupClock | None = None,
     autoupdate: AutoUpdate | None = None,
     update_poll_s: float = autoupdate_mod.IDLE_POLL_S,
@@ -342,7 +353,10 @@ def create_app(
     ``instance_token`` authenticates the ``/api/instance`` control endpoints
     (a random, unpublished one is used when omitted).  ``portable`` shows the
     running-from banner with Quit and exits after ``idle_timeout_s`` without
-    a page heartbeat (checked every ``idle_check_s`` against ``clock``).
+    a page heartbeat, or ``closed_grace_s`` after a page said it closed and
+    none beat since (checked every ``idle_check_s`` against ``clock``); once
+    silent for ``quiet_flush_s`` with no job running it flushes the
+    libraries to their drives, once per quiet spell.
     ``startup`` times the start; its line prints once the server is ready.
     ``autoupdate`` runs the component updater on the launch stick's store
     (default: the running stick's, none on a checkout); ``app_updates``
@@ -608,6 +622,8 @@ def create_app(
     job_managers.append(app.state.jobs)
     mark("loading jobs")
     app.state.last_heartbeat = clock()
+    app.state.page_closed_at = None
+    app.state.quiet_flushes = 0
     app.state.stopping = False
     idle_stop = threading.Event()
     quit_lock = threading.Lock()
@@ -727,7 +743,19 @@ def create_app(
         quit_done.set()
         stop_server()
 
+    def quiet_flush() -> None:
+        try:
+            for ref in libs.libraries():
+                if not ref.read_only:
+                    _flush_library(ref)
+            _sync_filesystems()
+        except Exception:
+            log.exception("flushing while quiet failed")
+        app.state.quiet_flushes += 1
+
     def watch_idle() -> None:
+        flushed = False  # flushed since the last beat or job
+        seen_beat = app.state.last_heartbeat
         while not idle_stop.wait(idle_check_s):
             if app.state.stopping:
                 return
@@ -737,12 +765,27 @@ def create_app(
                 # page open, so a failure still shows before idle exit.
                 app.state.last_heartbeat = clock()
                 continue
-            silent = clock() - app.state.last_heartbeat
-            if silent > idle_timeout_s and active_job_count() == 0:
+            last_beat = app.state.last_heartbeat
+            if last_beat != seen_beat:
+                seen_beat, flushed = last_beat, False
+            active = active_job_count()
+            if active:
+                flushed = False  # it writes: flush again once quiet
+            closed_at = app.state.page_closed_at
+            closed = closed_at is not None and closed_at >= last_beat
+            silent = clock() - last_beat
+            limit = closed_grace_s if closed else idle_timeout_s
+            if silent > limit and active == 0:
                 # Not forced: a job that started since the count wins.
                 if quit_now(force=False):
-                    log.info("no page open for %.0f s; stopped", silent)
+                    log.info(
+                        "no page open for %.0f s%s; stopped",
+                        silent, " (closed)" if closed else "",
+                    )
                     return
+            elif silent > quiet_flush_s and active == 0 and not flushed:
+                flushed = True
+                quiet_flush()
 
     launch_at_start = home if home is not None and home.is_launch else None
     runs_from_cache = portable and _runs_from_cache()
@@ -2215,6 +2258,13 @@ def create_app(
     @app.post("/api/heartbeat", status_code=204)
     def heartbeat() -> Response:
         app.state.last_heartbeat = clock()
+        return Response(status_code=204)
+
+    @app.post("/api/page-closed", status_code=204)
+    def page_closed() -> Response:
+        # A page is going away (closed, reloaded or left for another page):
+        # unless some page beats again, idle exit comes after the short grace.
+        app.state.page_closed_at = clock()
         return Response(status_code=204)
 
     @app.post("/api/quit")

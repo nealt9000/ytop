@@ -1138,3 +1138,12 @@ def test_stale_tab_reloads_when_its_token_is_refused(tmp_path):
     assert "mayReloadStaleTab()" in js  # never a reload loop
     # Only a refused token means a stale tab; any other 403 (origin, cross-site) must not reload.
     assert "CSRF token" in js
+
+
+def test_closing_page_never_beats_after_its_close_signal():
+    """Closing a tab fires pagehide, then visibilitychange (hidden): a beat
+    sent then would land after the close signal and cancel it, turning the
+    90 s exit into 3 h. A page that is leaving never beats."""
+    js = (app_module.STATIC_DIR / "js" / "lifecycle.js").read_text()
+    body = js.split("function heartbeat() {", 1)[1]
+    assert body.lstrip().startswith("if (leaving) return;")

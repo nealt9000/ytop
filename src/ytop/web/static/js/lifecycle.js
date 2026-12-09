@@ -46,6 +46,7 @@ function mayReloadStaleTab() {
 }
 
 function heartbeat() {
+  if (leaving) return; // closing fires visibilitychange after pagehide
   fetch("/api/heartbeat", {
     method: "POST",
     headers: { "X-CSRF-Token": csrfToken() },

@@ -1298,3 +1298,11 @@ def test_theater_key_storage_and_layout():
     assert '"ytop.theater"' in js
     css = (STATIC_DIR / "app.css").read_text()
     assert ".watch-layout.theater" in css
+
+
+def test_theater_cap_does_not_apply_in_fullscreen():
+    from ytop.web.app import STATIC_DIR
+
+    css = (STATIC_DIR / "app.css").read_text()
+    assert ".watch-layout.theater .player-wrap:not(:fullscreen) video" in css
+    assert ".watch-layout.theater .player-wrap video" not in css

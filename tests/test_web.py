@@ -1280,3 +1280,21 @@ def test_upgrade_review_counts_only_shared_videos_it_reads(
         "they get the upgrade too."
     ) in page
     assert "Gym);" not in page
+
+
+def test_watch_page_has_theater_toggle(client: TestClient):
+    html = client.get(f"/watch/{PLAYLIST_ID}/vid1").text
+    assert 'id="theater-toggle"' in html
+    assert 'aria-pressed="false"' in html
+    # Applied before first paint, so a remembered theater mode never jumps.
+    assert 'localStorage.getItem("ytop.theater")' in html
+
+
+def test_theater_key_storage_and_layout():
+    from ytop.web.app import STATIC_DIR
+
+    js = (STATIC_DIR / "js" / "player.js").read_text()
+    assert 'event.key !== "t"' in js
+    assert '"ytop.theater"' in js
+    css = (STATIC_DIR / "app.css").read_text()
+    assert ".watch-layout.theater" in css

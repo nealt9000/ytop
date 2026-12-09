@@ -4,6 +4,33 @@ import { syncAutoplayLinks } from "./ui.js";
 const STORAGE_AUTOPLAY = "ytop.autoplay";
 const STORAGE_CC = "ytop.cc";
 const STORAGE_SPEED = "ytop.speed";
+const STORAGE_THEATER = "ytop.theater";
+
+// Theater mode: the playlist moves below a full-width player. The template
+// applies a remembered choice before first paint; this wires the button and
+// the "t" key (also on a page whose video has no media).
+export function initTheater() {
+  const layout = $(".watch-layout");
+  const button = $("#theater-toggle");
+  if (!layout || !button) return;
+  const sync = () => {
+    button.setAttribute("aria-pressed", layout.classList.contains("theater") ? "true" : "false");
+  };
+  const toggle = () => {
+    const on = layout.classList.toggle("theater");
+    storageSet(STORAGE_THEATER, on ? "1" : "0");
+    sync();
+  };
+  sync();
+  button.addEventListener("click", toggle);
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "t" || event.ctrlKey || event.metaKey || event.altKey) return;
+    const target = event.target;
+    const tag = (target.tagName || "").toLowerCase();
+    if (["input", "textarea", "select"].includes(tag) || target.isContentEditable) return;
+    toggle();
+  });
+}
 
 export function initPlayer(data) {
   const video = $("#player");

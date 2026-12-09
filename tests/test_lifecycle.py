@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import threading
 import time
@@ -1095,6 +1096,36 @@ def test_heartbeat_ignores_visibility_and_quit_text_is_honest():
     # Force-quit cancels jobs; re-adding the playlist resumes the partials.
     assert "can be resumed next time" not in js
     assert "add the playlist again" in js
+
+
+def test_page_sends_close_signal_except_into_bfcache():
+    js = (app_module.STATIC_DIR / "js" / "lifecycle.js").read_text()
+    assert 'addEventListener("pagehide"' in js
+    # A page kept for Back/Forward may come back: it has not closed.
+    assert "event.persisted" in js
+    assert '"/api/page-closed"' in js
+    assert js.count("keepalive: true") >= 2
+
+
+def test_failed_heartbeat_shows_stopped_banner(tmp_path):
+    js = (app_module.STATIC_DIR / "js" / "lifecycle.js").read_text()
+    assert "#server-stopped" in js
+    app, _home, _libs = _app(tmp_path, portable=True)
+    with TestClient(app) as client:
+        html = client.get("/").text
+    banner = re.search(r'<div[^>]*id="server-stopped"[^>]*>(.*?)</div>', html, re.S)
+    assert banner, "stopped banner missing"
+    assert " hidden" in banner.group(0)
+    assert (
+        "YTOP has stopped. Start it from the stick again, then reload this page."
+        in " ".join(banner.group(1).split())
+    )
+
+
+def test_no_stopped_banner_outside_portable(tmp_path):
+    app, _home, _libs = _app(tmp_path)
+    with TestClient(app) as client:
+        assert 'id="server-stopped"' not in client.get("/").text
 
 
 def test_stale_tab_reloads_when_its_token_is_refused(tmp_path):

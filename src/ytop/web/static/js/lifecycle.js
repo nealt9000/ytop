@@ -8,6 +8,29 @@ import { $, csrfToken } from "./core.js";
 const HEARTBEAT_MS = 30000;
 
 let reloadingStaleTab = false;
+// Set once this page is going away: a beat cut short by the navigation is
+// not a stopped server.
+let leaving = false;
+
+// The server stops on its own (idle exit, Quit in another tab) and a page
+// cannot start it again: say so plainly instead of failing silently.
+function showStopped(stopped) {
+  const banner = $("#server-stopped");
+  if (banner) banner.hidden = !stopped;
+}
+
+// Tell the server this page is going away, so it can stop soon after the
+// last tab closes. A page kept for Back/Forward (persisted) may come back,
+// and a reload or the next page beats again at once, which cancels this.
+function pageClosed(event) {
+  if (event.persisted) return;
+  leaving = true;
+  fetch("/api/page-closed", {
+    method: "POST",
+    headers: { "X-CSRF-Token": csrfToken() },
+    keepalive: true,
+  }).catch(() => {});
+}
 
 function mayReloadStaleTab() {
   // At most one reload a minute, so a refusal with another cause can
@@ -28,6 +51,7 @@ function heartbeat() {
     headers: { "X-CSRF-Token": csrfToken() },
     keepalive: true,
   }).then(async (response) => {
+    if (!leaving) showStopped(false);
     // A tab left open from an earlier run holds that run's token: the
     // restarted server refuses it, so fetch the page again (once).  Any
     // other refusal (origin, cross-site) is not fixed by reloading.
@@ -37,7 +61,10 @@ function heartbeat() {
     if (!mayReloadStaleTab()) return;
     reloadingStaleTab = true;
     window.location.reload();
-  }).catch(() => {});
+  }).catch(() => {
+    // No answer at all: the server is gone.
+    if (!leaving) showStopped(true);
+  });
 }
 
 function askConfirm(prompt, action) {
@@ -105,6 +132,11 @@ export function initLifecycle() {
   heartbeat();
   window.setInterval(heartbeat, HEARTBEAT_MS);
   document.addEventListener("visibilitychange", heartbeat);
+  window.addEventListener("pagehide", pageClosed);
+  window.addEventListener("pageshow", (event) => {
+    // Back from the Back/Forward cache: alive again, beat at once.
+    if (event.persisted) { leaving = false; heartbeat(); }
+  });
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     event.stopPropagation();

@@ -72,6 +72,11 @@
     {{ product_name }} {{ app_offer.version }} is available. <a href="/app-update" class="btn tiny primary">Update</a>
   </div>
   {% endif %}
+  {% if portable %}
+  <div class="offer-switch server-stopped" id="server-stopped" role="alert" hidden>
+    {{ product_name }} has stopped. Start it from the stick again, then reload this page.
+  </div>
+  {% endif %}
   <main class="page" id="main-content" tabindex="-1">
     {% block content %}{% endblock %}
   </main>

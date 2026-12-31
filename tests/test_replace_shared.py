@@ -9,12 +9,22 @@ import pytest
 
 import ytop.publish as publish
 from factories import add_playlist, make_library
+from test_cross_playlist_dedup import (
+    _meta,
+    _offer,
+    _review,
+    _video_at,
+    two_playlists,  # noqa: F401 - fixture reuse
+)
+from test_download import fake_network, item  # noqa: F401 - fixture reuse
+from ytop.config import Config
 from ytop.layout import LibraryLayout
 from ytop.publish import (
     publish_download,
     recover_rename_journal,
     replace_shared_media,
 )
+from ytop.yt import download as download_mod
 from ytop.yt.metadata import read_json, write_json
 
 OLD = "Mix/01 - First.webm"
@@ -239,3 +249,97 @@ def test_a_copy_across_drives_lands_complete(shared, tmp_path, monkeypatch):
     assert final == shared.media_root / "Mix" / "01 - First.mp4"
     assert final.read_bytes() == b"new"
     assert list((shared.media_root / "Mix").glob(".ytoppublish-*")) == []
+
+
+# -- which quality a shared upgrade is judged against --------------------------
+
+TALL = {
+    "format_id": "399", "vcodec": "av01.0.08M.08", "acodec": "none",
+    "height": 1080, "width": 1920, "fps": 30, "ext": "webm",
+}
+
+
+def _destination_240_with_shared_480(tmp_path: Path, two_playlists):
+    """PL1 stores vidS at 480p; PL2 has stored quality 240p and reviews vidS
+    while YouTube also offers 1080p."""
+    calls, state, extracted = two_playlists
+    layout = make_library(tmp_path)
+    state["pl"] = "PL1"
+    state["items"] = [item(1, "vidS")]
+    _offer(state, "vidS", _video_at(480))
+    download_mod.fetch_playlist("PL1", Config(), library_root=layout.root)
+    assert _meta(layout, "PL1", "vidS")["format"]["height"] == 480
+
+    add_playlist(layout, "PL2", "List PL2", [])
+    destination = layout.playlist_meta_dir("PL2") / "playlist.json"
+    doc = read_json(destination)
+    doc["options"] = {"quality": "240p"}
+    write_json(destination, doc)
+
+    calls.clear()
+    extracted.clear()
+    probe = _review(layout.root, state, "PL2", ["vidS"])
+    _offer(state, "vidS", TALL)
+    return layout, calls, extracted, probe
+
+
+def _stored_quality(layout, playlist_id: str) -> str | None:
+    doc = read_json(layout.playlist_meta_dir(playlist_id) / "playlist.json")
+    return (doc.get("options") or {}).get("quality")
+
+
+def test_shared_upgrade_uses_shared_policy_and_keeps_stored_quality(
+    tmp_path: Path, two_playlists,
+):
+    layout, calls, _, probe = _destination_240_with_shared_480(
+        tmp_path, two_playlists,
+    )
+    download_mod.download_probe(
+        probe, Config(), library_root=layout.root,
+        max_height=1080, shared_policy="1080p", upgrade_shared=True,
+    )
+
+    assert calls == ["vidS"]
+    assert len(_media_files(layout)) == 1
+    owner, referrer = _meta(layout, "PL1", "vidS"), _meta(layout, "PL2", "vidS")
+    assert owner["files"]["media"] == referrer["files"]["media"]
+    assert owner["format"]["height"] == referrer["format"]["height"] == 1080
+    assert _stored_quality(layout, "PL2") == "240p"
+
+
+def test_shared_upgrade_without_shared_policy_uses_stored_quality(
+    tmp_path: Path, two_playlists,
+):
+    layout, calls, _, probe = _destination_240_with_shared_480(
+        tmp_path, two_playlists,
+    )
+    download_mod.download_probe(
+        probe, Config(), library_root=layout.root,
+        max_height=1080, upgrade_shared=True,
+    )
+
+    assert calls == []
+    assert len(_media_files(layout)) == 1
+    owner, referrer = _meta(layout, "PL1", "vidS"), _meta(layout, "PL2", "vidS")
+    assert owner["files"]["media"] == referrer["files"]["media"]
+    assert owner["format"]["height"] == referrer["format"]["height"] == 480
+    assert _stored_quality(layout, "PL2") == "240p"
+
+
+def test_keep_shared_downloads_nothing_even_with_shared_policy(
+    tmp_path: Path, two_playlists,
+):
+    layout, calls, _, probe = _destination_240_with_shared_480(
+        tmp_path, two_playlists,
+    )
+    download_mod.download_probe(
+        probe, Config(), library_root=layout.root,
+        max_height=1080, shared_policy="1080p", upgrade_shared=False,
+    )
+
+    assert calls == []
+    assert len(_media_files(layout)) == 1
+    owner, referrer = _meta(layout, "PL1", "vidS"), _meta(layout, "PL2", "vidS")
+    assert owner["files"]["media"] == referrer["files"]["media"]
+    assert owner["format"]["height"] == referrer["format"]["height"] == 480
+    assert _stored_quality(layout, "PL2") == "240p"

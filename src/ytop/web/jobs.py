@@ -1579,6 +1579,7 @@ class JobManager:
             if cancel.is_set():
                 raise JobCancelled("cancelled by the user")
 
+        self._annotate_probe(self.get(job_id) or job, probe)
         review = _compact_probe(
             probe, config, job.preserve_audio,
             self._review_destination(
@@ -2637,6 +2638,7 @@ class JobManager:
                 refresh_shared=job.refresh_shared,
                 # A single video added to a playlist leaves its quality alone.
                 quality=None if job.kind == "video" else job.policy,
+                shared_policy=job.policy,
                 library_root=location.root,
                 cancel=cancel.is_set,
                 on_item_start=on_start,

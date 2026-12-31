@@ -278,7 +278,7 @@
         {% if item.error_kind == "region_blocked" %}{{ item.error }}{% if not proxies_set %} <a href="/settings#proxies">Set up proxies</a>{% endif %}
         {% elif item.error_kind == "age_restricted" %}{{ item.error }}{% if not age_gate_set %} <a href="/settings#age-gate">Set up the age sign-in</a>{% endif %}
         {% elif item.error %}unavailable
-        {% elif item.existing %}{% if item.shared %}already on the stick · in {{ item.shared.owner_title }}{% if item.shared.height %} · {{ item.shared.height }}p{% endif %}{% elif item.queued_elsewhere %}being downloaded by another job{% else %}already downloaded{% endif %}
+        {% elif item.existing or (job.kind == "video" and (item.shared or item.queued_elsewhere)) %}{% if item.shared %}already on the stick · in {{ item.shared.owner_title }}{% if item.shared.height %} · {{ item.shared.height }}p{% endif %}{% elif item.queued_elsewhere %}being downloaded by another job{% else %}already downloaded{% endif %}
         {%- else %}{{ item.height }}p {{ item.video_codec }}{% if item.fps %} {{ item.fps|round|int }}fps{% endif %}{% if item.container %} · {{ item.container }}{% endif %}{% if item.audio_detail %} · {{ item.audio_detail }}{% endif %}{% if item.audio_alternates %} · +{{ item.audio_alternates }} alt audio{% endif %}
         {%- endif %}{% if item.also_in and not item.error %} · also in {{ item.also_in|join(", ") }}{% endif %}
       </td>

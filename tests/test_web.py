@@ -1155,6 +1155,13 @@ _SHARED_480 = {
     "audio_reason": "standard audio",
 }
 
+_SHARED_720 = {
+    "owner_title": "Gym", "height": 720,
+    "reasons": {"efficient": None, "480p": None, "720p": None,
+                "1080p": "720p", "native": "720p"},
+    "audio_reason": "standard audio",
+}
+
 
 def test_review_page_shows_shared_rows_and_notices(
     client: TestClient, monkeypatch,
@@ -1188,25 +1195,90 @@ def test_review_page_shows_shared_rows_and_notices(
     assert "data-shared-refresh hidden" not in page
 
 
-def test_review_page_shared_notice_wording_follows_the_policy(
+def test_review_page_shared_notice_uses_generic_wording_without_js(
     client: TestClient, monkeypatch,
 ):
     rows = [{"existing": True, "shared": _SHARED_480}]
-    native = _ready_job_with_rows(
-        client, monkeypatch, rows, existing_count=1, shared_count=1,
-        suggested_policy="native",
+    for policy, tier_wording in [
+        ("native", "at lower quality than Native"),
+        ("efficient", "without high-quality audio"),
+        ("720p", "at lower quality than 720p"),
+    ]:
+        job_id = _ready_job_with_rows(
+            client, monkeypatch, rows, existing_count=1, shared_count=1,
+            suggested_policy=policy,
+        )
+        page = client.get(f"/add/{job_id}").text
+        assert "at lower quality</span>" in page
+        assert "Upgrade them<" in page
+        assert tier_wording not in page
+        assert "Upgrade them to " not in page
+
+
+def test_review_page_filters_shared_rows_to_suggested_policy(
+    client: TestClient, monkeypatch,
+):
+    rows = [
+        {"existing": True, "shared": _SHARED_480},
+        {"existing": True, "shared": _SHARED_720},
+    ]
+    job_id = _ready_job_with_rows(
+        client, monkeypatch, rows, existing_count=2, shared_count=2,
+        suggested_policy="720p",
     )
-    page = client.get(f"/add/{native}").text
-    assert "at lower quality than Native" in page
-    assert "Upgrade them to Native" in page
-    assert "the chosen quality" not in page
-    efficient = _ready_job_with_rows(
-        client, monkeypatch, rows, existing_count=1, shared_count=1,
-        suggested_policy="efficient",
+    page = client.get(f"/add/{job_id}").text
+    assert "data-shared-quality hidden" not in page
+    assert page.count('name="shared_quality"') == 2  # no noscript fallback
+    assert re.search(
+        r'<span data-shared-quality-count>1</span>\s*'
+        r'<span data-shared-quality-noun>video is</span>', page,
     )
-    page = client.get(f"/add/{efficient}").text
-    assert "without high-quality audio" in page
-    assert "Upgrade them<" in page
+    assert '<span data-shared-owners>Road trip</span>' in page
+    assert '<span data-shared-owners-verb>gets</span>' in page
+    # Both candidates stay in the DOM: only the 480p copy is shown for the
+    # 720p suggestion, and review.js can reveal the other for a higher tier.
+    row_tags = re.findall(r"<li data-shared-row[^>]*>", page)
+    assert len(row_tags) == 2
+    shown = [tag for tag in row_tags if " hidden" not in tag]
+    hidden = [tag for tag in row_tags if " hidden" in tag]
+    assert len(shown) == 1 and "Road trip" in shown[0]
+    assert len(hidden) == 1 and "Gym" in hidden[0]
+    assert "data-reasons=" in hidden[0]
+
+    # With no row below the suggested choice the notice starts hidden, but
+    # still carries the rows and data review.js needs.
+    job_id = _ready_job_with_rows(
+        client, monkeypatch, rows, existing_count=2, shared_count=2,
+        suggested_policy="480p",
+    )
+    page = client.get(f"/add/{job_id}").text
+    assert "data-shared-quality hidden" in page
+    # A higher tier can still be submitted without JavaScript, so the choice
+    # stays on offer there (scripts never see the noscript radios).
+    fallback = re.search(r"<noscript>\s*<div class=\"shared-notice\".*?</noscript>",
+                         page, re.S)
+    assert fallback and "data-shared" not in fallback[0]
+    assert 'name="shared_quality" value="keep" checked>' in fallback[0]
+    assert 'name="shared_quality" value="upgrade">' in fallback[0]
+    assert re.search(r'name="shared_quality" value="keep" checked disabled', page)
+    assert re.search(r'name="shared_quality" value="upgrade" disabled', page)
+    assert len(re.findall(r"<li data-shared-row[^>]*>", page)) == 2
+    assert len(re.findall(r"<li data-shared-row[^>]* hidden>", page)) == 2
+
+    # A standard-audio row counts once high-quality audio is kept.
+    job_id = _ready_job_with_rows(
+        client, monkeypatch, rows, existing_count=2, shared_count=2,
+        suggested_policy="efficient", preserve_audio=True,
+    )
+    page = client.get(f"/add/{job_id}").text
+    assert "data-shared-quality hidden" not in page
+    assert re.search(
+        r'<span data-shared-quality-count>2</span>\s*'
+        r'<span data-shared-quality-noun>videos are</span>', page,
+    )
+    assert '<span data-shared-reason>standard audio</span>' in page
+    assert '<span data-shared-owners>Road trip, Gym</span>' in page
+    assert '<span data-shared-owners-verb>get</span>' in page
 
 
 def test_review_header_leaves_out_a_zero_own_count(client: TestClient, monkeypatch):

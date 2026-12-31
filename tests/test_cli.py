@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from factories import library_set
 from factories import make_library as factory_library
 from ytop.cli import main
 from ytop.layout import read_library
@@ -235,6 +236,57 @@ def test_fetch_upgrade_flag_reaches_fetch_playlist(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(download_mod, "fetch_playlist", fake_fetch)
     main(["fetch", "PL1", "--library", str(root), "--upgrade"])
     assert seen.get("upgrade") is True
+
+
+def test_fetch_cookies_from_browser_reaches_pot_options(tmp_path: Path, monkeypatch):
+    from ytop.config import SESSION_AUTH
+    from ytop.yt import download as download_mod
+    from ytop.yt import pot
+
+    root = factory_library(tmp_path / "lib").root
+    seen: list = []
+
+    def fake_fetch(value, cfg, **kwargs):
+        opts: dict = {}
+        pot.apply_auth_options(opts, cfg)
+        seen.append(opts.get("cookiesfrombrowser"))
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(download_mod, "fetch_playlist", fake_fetch)
+    try:
+        main(["fetch", "PL1", "--library", str(root)])
+        assert seen[-1] is None
+        main([
+            "fetch", "PL1", "--library", str(root),
+            "--cookies-from-browser", "firefox:work",
+        ])
+        assert seen[-1] == ("firefox", "work", None, None)
+    finally:
+        SESSION_AUTH.disable()
+
+
+def test_fetch_to_library_id_uses_that_library(tmp_path: Path, monkeypatch):
+    from ytop.libraries import LibrarySet
+    from ytop.yt import download as download_mod
+
+    home = factory_library(tmp_path / "home").root
+    ref = library_set(home).add_folder(tmp_path / "other", "Other")
+    original_init = LibrarySet.__init__
+
+    def init_without_detect(self, *args, **kwargs):
+        kwargs["detect"] = False
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(LibrarySet, "__init__", init_without_detect)
+    seen: dict = {}
+
+    def fake_fetch(value, cfg, **kwargs):
+        seen.update(kwargs)
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(download_mod, "fetch_playlist", fake_fetch)
+    main(["fetch", "PL1", "--library", str(home), "--to", ref.id])
+    assert seen["library_root"] == ref.root
 
 
 def test_ctrl_c_cancels_fetch_like_the_web_cancel(tmp_path: Path, monkeypatch, capsys):

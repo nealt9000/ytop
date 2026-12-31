@@ -290,6 +290,64 @@ def test_release_frees_lock_for_next_claim():
     instance.release(second)
 
 
+def test_windows_lock_locks_one_byte_at_offset_zero(tmp_path: Path, monkeypatch):
+    import types
+
+    calls: list[tuple[int, int, int]] = []
+    held: set[int] = set()
+    fake = types.ModuleType("msvcrt")
+    fake.LK_NBLCK = 2
+    fake.LK_UNLCK = 0
+
+    def locking(fd, mode, n):
+        calls.append((mode, n, os.lseek(fd, 0, os.SEEK_CUR)))
+        if mode == fake.LK_UNLCK:
+            held.discard(fd)
+            return
+        if fd in held:
+            raise OSError("already locked")
+        held.add(fd)
+
+    fake.locking = locking
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    monkeypatch.setattr(instance.sys, "platform", "win32")
+    path = tmp_path / "lock"
+    with open(path, "wb+") as handle:
+        handle.write(b"pid")
+        handle.flush()
+        fd = handle.fileno()
+        assert instance._try_lock(fd) is True
+        assert instance._try_lock(fd) is False
+        instance._unlock(fd)
+        assert instance._try_lock(fd) is True
+        instance._unlock(fd)
+    assert calls == [
+        (fake.LK_NBLCK, 1, 0),
+        (fake.LK_NBLCK, 1, 0),
+        (fake.LK_UNLCK, 1, 0),
+        (fake.LK_NBLCK, 1, 0),
+        (fake.LK_UNLCK, 1, 0),
+    ]
+
+
+def test_windows_unlock_swallows_oserror(tmp_path: Path, monkeypatch):
+    import types
+
+    fake = types.ModuleType("msvcrt")
+    fake.LK_UNLCK = 0
+
+    def locking(fd, mode, n):
+        raise OSError("not locked")
+
+    fake.locking = locking
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    monkeypatch.setattr(instance.sys, "platform", "win32")
+    path = tmp_path / "lock"
+    path.write_bytes(b"pid")
+    with open(path, "r+b") as handle:
+        instance._unlock(handle.fileno())
+
+
 def _non_http_server() -> tuple[socket.socket, int]:
     """Answers every connection like an SSH daemon, then hangs up."""
     srv = socket.socket()

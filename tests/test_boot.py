@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import platform
 import shutil
 import socket
 import subprocess
@@ -11,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from ytop import runtime
 from ytop.cli import main
 from ytop.runtime import current_platform
 from ytop.stick import boot
@@ -178,6 +180,21 @@ def test_boot_passes_ytop_args(tmp_path: Path):
     proc, out = run_boot(root, tmp_path, "--", "doctor", "--json")
     assert proc.returncode == 0, proc.stderr
     assert out["argv"] == ["doctor", "--json"]
+
+
+@pytest.mark.parametrize("system", ["linux", "darwin", "win32", "freebsd13"])
+@pytest.mark.parametrize(
+    "machine",
+    ["x86_64", "AMD64", "aarch64", "arm64", "ARM64", "i686", "riscv64", ""],
+)
+def test_platform_key_agrees_with_runtime(monkeypatch, system, machine):
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    try:
+        expected = runtime.current_platform()
+    except runtime.UnsupportedPlatform:
+        expected = None
+    assert boot.platform_key() == expected
 
 
 def test_boot_missing_platform_exit_3(tmp_path: Path):

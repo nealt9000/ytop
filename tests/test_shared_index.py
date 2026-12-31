@@ -8,6 +8,7 @@ import pytest
 
 from factories import add_playlist, library_set, make_library
 from ytop.layout import LibraryLayout
+from ytop.publish import iter_video_metas
 from ytop.web.library import Library
 from ytop.yt.metadata import read_json, write_json
 from ytop.yt.shared import MediaIndex, SharedCopy, below_choice, copy_video_meta
@@ -29,6 +30,23 @@ def layout(tmp_path: Path) -> LibraryLayout:
     add_playlist(layout, PL1, "First", [("vidS", "Shared")])
     _set_meta(layout, PL1, "vidS", format={"height": 480, "audio_id": "140"})
     return layout
+
+
+def _record_playlist_reads(monkeypatch) -> list[Path]:
+    from ytop import publish
+    from ytop.yt import shared
+
+    reads: list[Path] = []
+    real = publish.read_json
+
+    def spy(path, *args, **kwargs):
+        if Path(path).name == "playlist.json":
+            reads.append(Path(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(publish, "read_json", spy)
+    monkeypatch.setattr(shared, "read_json", spy)
+    return reads
 
 
 def test_index_finds_video_with_owner_and_height(layout: LibraryLayout):
@@ -145,6 +163,109 @@ def test_cached_index_looks_up_only_bumped_videos(layout: LibraryLayout, monkeyp
     (layout.media_root / ref).unlink()
     shared.bump(layout.root, "vidN")
     assert shared.cached_index(layout)[1].find("vidN") is None
+
+
+def test_refresh_reads_only_touched_playlists_file(layout: LibraryLayout, monkeypatch):
+    from ytop.yt import shared
+
+    for index in range(10):
+        add_playlist(
+            layout,
+            f"PLUNRELATED{index}",
+            f"Unrelated {index}",
+            [(f"vidU{index}", f"Unrelated {index}")],
+        )
+    reads = _record_playlist_reads(monkeypatch)
+    _, _ = shared.cached_index(layout)
+    reads.clear()
+
+    _set_meta(layout, PL1, "vidS", format={"height": 720, "audio_id": "140"})
+    shared.bump(layout.root, "vidS")
+    monkeypatch.setattr(shared.MediaIndex, "build", None)
+    _, updated = shared.cached_index(layout)
+
+    assert set(reads) == {layout.playlist_meta_dir(PL1) / "playlist.json"}
+    copy = updated.find("vidS")
+    assert copy is not None
+    assert copy.height == 720
+
+
+def test_refresh_reads_renamed_playlist_title(layout: LibraryLayout, monkeypatch):
+    from ytop.yt import shared
+
+    _, first = shared.cached_index(layout)
+    assert first.find("vidS").owner_title == "First"
+    path = layout.playlist_meta_dir(PL1) / "playlist.json"
+    doc = read_json(path) or {}
+    doc["title"] = "Renamed"
+    write_json(path, doc)
+
+    shared.bump(layout.root, "vidS")
+    monkeypatch.setattr(shared.MediaIndex, "build", None)
+    _, updated = shared.cached_index(layout)
+
+    copy = updated.find("vidS")
+    assert copy is not None
+    assert copy.owner_title == "Renamed"
+    assert copy.playlists == ((PL1, "Renamed"),)
+
+
+def test_refresh_keeps_owner_when_reference_is_in_another_folder(
+    layout: LibraryLayout, monkeypatch
+):
+    from ytop.yt import shared
+
+    add_playlist(layout, PL2, "Mix", [("vidS", "Shared")], media=False, folder="Mix")
+    ref = read_json(layout.video_meta_dir(PL1, "vidS") / "meta.json")["files"]["media"]
+    _set_meta(layout, PL2, "vidS", files={"media": ref})
+    _, first = shared.cached_index(layout)
+    assert first.find("vidS").owner_id == PL1
+
+    shared.bump(layout.root, "vidS")
+    monkeypatch.setattr(shared.MediaIndex, "build", None)
+    _, updated = shared.cached_index(layout)
+
+    copy = updated.find("vidS")
+    assert copy is not None
+    assert copy.owner_id == PL1
+    assert sorted(copy.playlists) == sorted([(PL1, "First"), (PL2, "Mix")])
+
+
+def test_iter_video_metas_without_playlist_file_uses_folder_name(
+    layout: LibraryLayout,
+):
+    folder = layout.playlist_meta_dir("PLNOFILE")
+    (folder / "videos" / "vidX").mkdir(parents=True)
+    write_json(folder / "videos" / "vidX" / "meta.json", {"id": "vidX"})
+
+    row = next(row for row in iter_video_metas(layout) if row[1] == "vidX")
+
+    assert row[0] == "PLNOFILE"
+    assert row[2] == folder / "videos" / "vidX" / "meta.json"
+    assert row[3] == {"id": "vidX"}
+
+
+def test_iter_video_metas_all_videos_in_sorted_order(layout: LibraryLayout):
+    add_playlist(layout, PL2, "Second", [("vidB", "B"), ("vidA", "A")])
+    add_playlist(layout, "PL0", "Zeroth", [("vidZ", "Z")])
+
+    rows = [(pid, vid) for pid, vid, _, _ in iter_video_metas(layout)]
+
+    assert rows == [
+        ("PL0", "vidZ"),
+        (PL1, "vidS"),
+        (PL2, "vidA"),
+        (PL2, "vidB"),
+    ]
+
+
+def test_iter_video_metas_missing_wanted_id_reads_no_playlist_file(
+    layout: LibraryLayout, monkeypatch
+):
+    reads = _record_playlist_reads(monkeypatch)
+
+    assert list(iter_video_metas(layout, ["vidMissing"])) == []
+    assert reads == []
 
 
 def test_create_playlist_bumps_new_references(layout: LibraryLayout, monkeypatch):

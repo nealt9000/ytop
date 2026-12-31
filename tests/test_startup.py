@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import socket
 import sys
 import time
 
@@ -11,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from factories import lib_root, library_set
 from ytop.startup import BOOT_T0_ENV, StartupClock, from_environment, process_start_time
+from ytop.web import app as app_module
 from ytop.web.app import create_app
 
 
@@ -115,6 +118,56 @@ def test_a_missing_btime_never_breaks_a_start(monkeypatch):
     monkeypatch.setattr(startup_module.sys, "platform", "linux")
     monkeypatch.setattr("builtins.open", fake_open)
     assert process_start_time() is None
+
+
+def test_bind_first_free_tries_each_port_then_zero(monkeypatch):
+    real_socket = socket.socket
+    ports: list[int] = []
+    created: list[socket.socket] = []
+
+    class FakeSocket(real_socket):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+        def bind(self, address):
+            port = address[1]
+            ports.append(port)
+            if port != 0:
+                raise OSError(errno.EADDRINUSE, "in use")
+            super().bind(address)
+
+    monkeypatch.setattr(app_module.socket, "socket", FakeSocket)
+    sock = app_module._bind_first_free("127.0.0.1", 8765)
+    try:
+        assert ports == [8765, *range(8766, 8800), 0]
+        assert sock.getsockname()[1] > 0
+        assert len(created) == 36
+        assert all(failed.fileno() == -1 for failed in created[:-1])
+    finally:
+        sock.close()
+
+
+def test_bind_first_free_raises_when_no_port_is_free(monkeypatch):
+    real_socket = socket.socket
+    ports: list[int] = []
+    created: list[socket.socket] = []
+
+    class RefusingSocket(real_socket):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+        def bind(self, address):
+            ports.append(address[1])
+            raise OSError(errno.EADDRINUSE, "in use")
+
+    monkeypatch.setattr(app_module.socket, "socket", RefusingSocket)
+    with pytest.raises(OSError, match="no free port"):
+        app_module._bind_first_free("127.0.0.1", 8765)
+    assert ports == [8765, *range(8766, 8800), 0]
+    assert len(created) == 36
+    assert all(sock.fileno() == -1 for sock in created)
 
 
 def test_the_line_prints_once_and_never_without_a_clock(tmp_path, capsys):

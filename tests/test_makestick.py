@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -2348,6 +2349,19 @@ def _assert_mac_markers(target: Path) -> None:
     assert (target / ".fseventsd" / "no_log").read_bytes() == b""
 
 
+def _assert_mac_leftovers_handled(target: Path) -> None:
+    """A Mac has the volume mounted and in use, so what it wrote stays; any
+    other host clears it.  ``._*`` files stay everywhere."""
+    logs = sorted(p.name for p in (target / ".fseventsd").iterdir())
+    if sys.platform == "darwin":
+        assert (target / ".Spotlight-V100/Store-V2/UUID/live.0.indexPostings").is_file()
+        assert logs == ["0000000000123abc", "fseventsd-uuid", "no_log"]
+    else:
+        assert not (target / ".Spotlight-V100").exists()
+        assert logs == ["no_log"]
+    assert (target / "._README.txt").is_file()
+
+
 def test_new_stick_tells_macos_not_to_index_it(tmp_path: Path, image: Path):
     home, libs, library = home_library(tmp_path)
     target = new_target(tmp_path)
@@ -2358,18 +2372,16 @@ def test_new_stick_tells_macos_not_to_index_it(tmp_path: Path, image: Path):
 
 def test_new_stick_over_mac_leftovers(tmp_path: Path, image: Path):
     """Spotlight's and fseventsd's folders and AppleDouble files are no
-    foreign files; what a Mac wrote is cleared, ``._*`` files stay."""
+    foreign files."""
     home, libs, library = home_library(tmp_path)
     target = new_target(tmp_path)
     _mac_leftovers(target)
     make(target, image, library, platforms=["linux-x86_64"], label="A")
     _assert_mac_markers(target)
-    assert not (target / ".Spotlight-V100").exists()
-    assert sorted(p.name for p in (target / ".fseventsd").iterdir()) == ["no_log"]
-    assert (target / "._README.txt").is_file()
+    _assert_mac_leftovers_handled(target)
 
 
-def test_upgrade_adds_mac_markers_and_clears_the_index(tmp_path: Path, image: Path):
+def test_upgrade_adds_mac_markers(tmp_path: Path, image: Path):
     home, libs, library = home_library(tmp_path)
     target = new_target(tmp_path)
     make(target, image, library, platforms=PLATS, label="Old")
@@ -2382,9 +2394,7 @@ def test_upgrade_adds_mac_markers_and_clears_the_index(tmp_path: Path, image: Pa
     assert plan.mode == "upgrade"
     ms.run_make(plan, newer, library, lambda update: None)
     _assert_mac_markers(target)
-    assert not (target / ".Spotlight-V100").exists()
-    assert sorted(p.name for p in (target / ".fseventsd").iterdir()) == ["no_log"]
-    assert (target / "._README.txt").is_file()
+    _assert_mac_leftovers_handled(target)
     assert (target / ".ytop/app/ytop/NEW_APP").is_file()
 
 

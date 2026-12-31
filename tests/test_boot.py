@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -490,7 +491,13 @@ def test_boot_names_a_journal_entry_with_undecodable_bytes(tmp_path: Path):
     (yt / "lib/common").mkdir(parents=True)
     (yt / "lib/common/kept.py").write_text("kept\n")
     raw = b"lib/common/odd-\xff.py"
-    with open(os.fsencode(yt) + b"/" + raw, "wb") as handle:
+    try:
+        handle = open(os.fsencode(yt) + b"/" + raw, "wb")
+    except OSError as exc:
+        if exc.errno != errno.EILSEQ:
+            raise
+        pytest.skip("filesystem does not accept non-UTF-8 byte names (APFS)")
+    with handle:
         handle.write(b"added\n")
     (target / boot.OLD / "app").mkdir(parents=True)
     (target / boot.OLD / boot.JOURNAL).write_bytes(raw + b"\n")

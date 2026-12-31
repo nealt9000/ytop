@@ -184,6 +184,12 @@ def test_stdlib_pruned(tmp_path):
 
 
 def test_case_only_name_clash_refused(tmp_path):
+    probe = tmp_path / "case-probe"
+    probe.write_text("x")
+    if (tmp_path / "CASE-PROBE").exists():
+        probe.unlink()
+        pytest.skip("filesystem is case-insensitive")
+    probe.unlink()
     (tmp_path / "share/terminfo/p").mkdir(parents=True)
     (tmp_path / "share/terminfo/P").mkdir()
     (tmp_path / "share/Readme").write_text("x")
@@ -191,6 +197,14 @@ def test_case_only_name_clash_refused(tmp_path):
         bs.check_case_collisions(tmp_path)
     (tmp_path / "share/terminfo/P").rmdir()
     bs.check_case_collisions(tmp_path)
+
+
+def test_case_only_name_clash_message_on_any_filesystem(tmp_path, monkeypatch):
+    # A case-insensitive host (a Mac) cannot hold both names, so list them.
+    names = ("share/terminfo/P", "share/terminfo/p")
+    monkeypatch.setattr(Path, "rglob", lambda self, pattern: [self / n for n in names])
+    with pytest.raises(bs.BuildError, match="share/terminfo/P / share/terminfo/p"):
+        bs.check_case_collisions(tmp_path)
 
 
 def test_build_through_symlinked_out_dir(tmp_path):

@@ -1,3 +1,4 @@
+import shlex
 import sys
 import textwrap
 from dataclasses import replace
@@ -72,7 +73,9 @@ def _fake_python(tmp_path, doc):
         sys.stdout.write("\\x1eYTOP-RUNNER " + json.dumps({doc!r}) + "\\n")
         """))
     wrapper = tmp_path / "fakepy"
-    wrapper.write_text(f"#!/bin/sh\nshift 4\nexec {sys.executable} {script}\n")
+    wrapper.write_text(
+        f"#!/bin/sh\nshift 4\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))}\n"
+    )
     wrapper.chmod(0o755)
     return str(wrapper)
 

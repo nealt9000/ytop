@@ -1,10 +1,14 @@
+import sys
 from pathlib import Path
+
+import pytest
 
 from ytop import fsinfo
 from ytop.fsinfo import FAT32_MAX_FILE, fits_on, fs_info
 
 
 def test_fs_info_parses_mounts(monkeypatch):
+    monkeypatch.setattr(fsinfo.sys, "platform", "linux")
     monkeypatch.setattr(
         fsinfo,
         "_read_mounts",
@@ -20,6 +24,7 @@ def test_fs_info_parses_mounts(monkeypatch):
 
 
 def test_fs_info_octal_escapes(monkeypatch):
+    monkeypatch.setattr(fsinfo.sys, "platform", "linux")
     monkeypatch.setattr(
         fsinfo,
         "_read_mounts",
@@ -39,6 +44,11 @@ def test_fs_info_darwin_msdos(monkeypatch):
         monkeypatch.setattr(fsinfo, "_darwin_fstype", lambda p, n=name: n)
         info = fs_info(Path("/Volumes/X"))
         assert (info.fstype, info.max_file_bytes) == (expect, limit)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="calls the macOS statfs")
+def test_fs_info_reads_the_real_mac_filesystem(tmp_path):
+    assert fs_info(tmp_path).fstype != "unknown"
 
 
 def test_fs_info_windows_fat32_and_exfat(monkeypatch):
@@ -113,6 +123,7 @@ def test_refused_root_follows_sys_platform(monkeypatch):
 
 
 def test_fs_info_duplicate_mount_prefers_last(monkeypatch):
+    monkeypatch.setattr(fsinfo.sys, "platform", "linux")
     monkeypatch.setattr(
         fsinfo,
         "_read_mounts",
@@ -123,6 +134,7 @@ def test_fs_info_duplicate_mount_prefers_last(monkeypatch):
 
 
 def test_fs_info_linux_msdos_is_fat(monkeypatch):
+    monkeypatch.setattr(fsinfo.sys, "platform", "linux")
     monkeypatch.setattr(
         fsinfo,
         "_read_mounts",

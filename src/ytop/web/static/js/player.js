@@ -25,6 +25,7 @@ export function initTheater() {
   button.addEventListener("click", toggle);
   document.addEventListener("keydown", (event) => {
     if (event.key !== "t" || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.repeat || event.defaultPrevented || document.querySelector("dialog[open]")) return;
     const target = event.target;
     const tag = (target.tagName || "").toLowerCase();
     if (["input", "textarea", "select"].includes(tag) || target.isContentEditable) return;

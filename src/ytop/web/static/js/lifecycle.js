@@ -11,6 +11,9 @@ let reloadingStaleTab = false;
 // Set once this page is going away: a beat cut short by the navigation is
 // not a stopped server.
 let leaving = false;
+// Counts returns from the Back/Forward cache; a beat sent before one says
+// nothing about the server now.
+let restores = 0;
 
 // The server stops on its own (idle exit, Quit in another tab) and a page
 // cannot start it again: say so plainly instead of failing silently.
@@ -47,12 +50,13 @@ function mayReloadStaleTab() {
 
 function heartbeat() {
   if (leaving) return; // closing fires visibilitychange after pagehide
+  const beat = restores;
   fetch("/api/heartbeat", {
     method: "POST",
     headers: { "X-CSRF-Token": csrfToken() },
     keepalive: true,
   }).then(async (response) => {
-    if (!leaving) showStopped(false);
+    if (!leaving && beat === restores) showStopped(false);
     // A tab left open from an earlier run holds that run's token: the
     // restarted server refuses it, so fetch the page again (once).  Any
     // other refusal (origin, cross-site) is not fixed by reloading.
@@ -64,7 +68,7 @@ function heartbeat() {
     window.location.reload();
   }).catch(() => {
     // No answer at all: the server is gone.
-    if (!leaving) showStopped(true);
+    if (!leaving && beat === restores) showStopped(true);
   });
 }
 
@@ -136,7 +140,7 @@ export function initLifecycle() {
   window.addEventListener("pagehide", pageClosed);
   window.addEventListener("pageshow", (event) => {
     // Back from the Back/Forward cache: alive again, beat at once.
-    if (event.persisted) { leaving = false; heartbeat(); }
+    if (event.persisted) { leaving = false; restores += 1; heartbeat(); }
   });
   form.addEventListener("submit", (event) => {
     event.preventDefault();

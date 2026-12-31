@@ -1147,3 +1147,39 @@ def test_closing_page_never_beats_after_its_close_signal():
     js = (app_module.STATIC_DIR / "js" / "lifecycle.js").read_text()
     body = js.split("function heartbeat() {", 1)[1]
     assert body.lstrip().startswith("if (leaving) return;")
+
+
+def test_heartbeat_ignores_a_beat_from_before_a_restore():
+    """A beat sent before the page was frozen can fail after Back/Forward
+    restores it; its result says nothing about the server now (#78)."""
+    js = (app_module.STATIC_DIR / "js" / "lifecycle.js").read_text()
+    assert "let restores = 0;" in js
+    body = js.split("function heartbeat() {", 1)[1]
+    body = body.split("function askConfirm(", 1)[0]
+    assert body.lstrip().startswith("if (leaving) return;")
+    assert body.index("const beat = restores;") < body.index("fetch(")
+    assert "if (!leaving && beat === restores) showStopped(false);" in body
+    assert "if (!leaving && beat === restores) showStopped(true);" in body
+    assert body.count("showStopped(") == 2
+
+    handler = js.split('window.addEventListener("pageshow",', 1)[1]
+    handler = handler.split("});", 1)[0]
+    assert handler.index("restores += 1") < handler.index("heartbeat()")
+
+
+def test_stopped_banner_stays_in_view():
+    css = (app_module.STATIC_DIR / "app.css").read_text()
+    assert css.index(".server-stopped {") > css.index(".offer-switch {")
+    rule = css.split(".server-stopped {", 1)[1].split("}", 1)[0]
+    assert "position: sticky;" in rule
+    assert "top: 66px;" in rule
+    assert (
+        "linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg)"
+        in rule
+    )
+    narrow = re.search(
+        r"@media \(max-width: 820px\)\s*\{\s*\.server-stopped\s*\{([^}]*)\}",
+        css,
+    )
+    assert narrow
+    assert "position: fixed;" in narrow.group(1)

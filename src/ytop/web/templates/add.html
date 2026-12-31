@@ -168,46 +168,61 @@
   </label>
   {% endif %}
   {% if not job.upgrade_height %}
-  {% set policy_text = job.suggested_policy|string %}
-  {% if policy_text.endswith("p") and policy_text[:-1].isdigit() %}
-    {% set head_text = "at lower quality than " ~ policy_text %}{% set upgrade_text = "Upgrade them to " ~ policy_text %}
-  {% elif policy_text == "native" %}
-    {% set head_text = "at lower quality than Native" %}{% set upgrade_text = "Upgrade them to Native" %}
-  {% elif policy_text == "efficient" %}
-    {% set head_text = "without high-quality audio" %}{% set upgrade_text = "Upgrade them" %}
-  {% else %}
-    {% set head_text = "at lower quality" %}{% set upgrade_text = "Upgrade them" %}
-  {% endif %}
-  {% set sq = namespace(rows=[], owners=[]) %}
+  {# Every candidate row stays in the DOM for review.js. Without JavaScript
+     only those short of the suggested quality and the stored audio tick show,
+     in wording that names no tier: another one may be submitted. #}
+  {% set sq = namespace(rows=[], owners=[], shown=0) %}
   {% for item in job.items if item.shared and (item.shared.audio_reason or item.shared.reasons.values()|select|list) %}
-    {% set sq.rows = sq.rows + [item] %}
-    {% if item.shared.owner_title not in sq.owners %}{% set sq.owners = sq.owners + [item.shared.owner_title] %}{% endif %}
+    {% set why = [item.shared.reasons.get(job.suggested_policy), item.shared.audio_reason if job.preserve_audio else none]|select|join(", ") %}
+    {% set sq.rows = sq.rows + [(item, why)] %}
+    {% if why %}
+      {% set sq.shown = sq.shown + 1 %}
+      {% if item.shared.owner_title not in sq.owners %}{% set sq.owners = sq.owners + [item.shared.owner_title] %}{% endif %}
+    {% endif %}
   {% endfor %}
   {% if sq.rows %}
-  <div class="shared-notice" role="group" aria-label="Videos already on the stick" data-shared-quality>
+  <div class="shared-notice" role="group" aria-label="Videos already on the stick" data-shared-quality{% if not sq.shown %} hidden{% endif %}>
     <p>
-      <span data-shared-quality-count>{{ sq.rows|length }}</span>
-      <span data-shared-quality-noun>video{% if sq.rows|length != 1 %}s are{% else %} is{% endif %}</span>
-      already on the stick <span data-shared-head>{{ head_text }}</span>:
+      <span data-shared-quality-count>{{ sq.shown }}</span>
+      <span data-shared-quality-noun>video{% if sq.shown != 1 %}s are{% else %} is{% endif %}</span>
+      already on the stick <span data-shared-head>at lower quality</span>:
     </p>
     <ul class="shared-list">
-      {% for item in sq.rows %}
-      <li data-shared-row data-reasons='{{ item.shared.reasons|tojson }}' data-audio-reason='{{ (item.shared.audio_reason or "")|tojson }}' data-owner='{{ item.shared.owner_title|tojson }}'>
-        {{ item.title }} — <span data-shared-reason>{% if item.shared.height %}{{ item.shared.height }}p{% else %}unknown height{% endif %}</span>
+      {% for item, why in sq.rows %}
+      <li data-shared-row data-reasons='{{ item.shared.reasons|tojson }}' data-audio-reason='{{ (item.shared.audio_reason or "")|tojson }}' data-owner='{{ item.shared.owner_title|tojson }}'{% if not why %} hidden{% endif %}>
+        {{ item.title }} — <span data-shared-reason>{% if why %}{{ why }}{% elif item.shared.height %}{{ item.shared.height }}p{% else %}unknown height{% endif %}</span>
         <span class="muted">(in {{ item.shared.owner_title }})</span>
       </li>
       {% endfor %}
     </ul>
     <label class="check-row">
-      <input type="radio" name="shared_quality" value="keep" checked>
+      <input type="radio" name="shared_quality" value="keep" checked{% if not sq.shown %} disabled{% endif %}>
       <span>Keep the copies on the stick</span>
     </label>
     <label class="check-row">
-      <input type="radio" name="shared_quality" value="upgrade">
-      <span data-shared-upgrade-label>{{ upgrade_text }}</span>
+      <input type="radio" name="shared_quality" value="upgrade"{% if not sq.shown %} disabled{% endif %}>
+      <span data-shared-upgrade-label>Upgrade them</span>
     </label>
     <p class="muted small">Upgrading replaces the one shared file, so <span data-shared-owners>{{ sq.owners|join(", ") }}</span> <span data-shared-owners-verb>{% if sq.owners|length == 1 %}gets{% else %}get{% endif %}</span> it too.</p>
+    <noscript><p class="muted small">A higher quality or high-quality audio may upgrade more videos than are listed here.</p></noscript>
   </div>
+  {% if not sq.shown %}
+  {# The notice above is hidden, but a higher choice may still be submitted. #}
+  <noscript>
+    <div class="shared-notice" role="group" aria-label="Videos already on the stick">
+      <p>If you pick a higher quality or high-quality audio, some videos already on the stick may be lower than that.</p>
+      <label class="check-row">
+        <input type="radio" name="shared_quality" value="keep" checked>
+        <span>Keep the copies on the stick</span>
+      </label>
+      <label class="check-row">
+        <input type="radio" name="shared_quality" value="upgrade">
+        <span>Upgrade them</span>
+      </label>
+      <p class="muted small">Upgrading replaces the one shared file, so other playlists that use it get it too.</p>
+    </div>
+  </noscript>
+  {% endif %}
   {% endif %}
   {% if job.existing_count %}
   {% set rs = namespace(count=0) %}

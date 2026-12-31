@@ -100,7 +100,8 @@ def iter_video_metas(
     layout: LibraryLayout, video_ids: Iterable[str] | None = None
 ) -> Iterator[tuple[str, str, Path, dict]]:
     """Yield ``(playlist_id, video_id, meta.json path, meta)`` for the library,
-    or only for ``video_ids`` (their folders alone are read)."""
+    or only for ``video_ids`` (their folders alone are read).  A playlist's
+    own file is read only when it holds one of the videos."""
     if not layout.meta_root.is_dir():
         return
     wanted: list[str] | None = None
@@ -114,11 +115,10 @@ def iter_video_metas(
     for playlist_dir in sorted(layout.meta_root.iterdir()):
         if not playlist_dir.is_dir() or playlist_dir.name.startswith("."):
             continue
-        playlist = read_json(playlist_dir / PLAYLIST_FILE) or {}
-        playlist_id = str(playlist.get("id") or playlist_dir.name)
         videos_dir = playlist_dir / "videos"
         if not videos_dir.is_dir():
             continue
+        playlist_id: str | None = None
         video_dirs = (
             sorted(videos_dir.iterdir()) if wanted is None
             else [videos_dir / name for name in wanted]
@@ -128,6 +128,9 @@ def iter_video_metas(
             meta = read_json(path)
             if meta is None:
                 continue
+            if playlist_id is None:
+                playlist = read_json(playlist_dir / PLAYLIST_FILE) or {}
+                playlist_id = str(playlist.get("id") or playlist_dir.name)
             yield playlist_id, str(meta.get("id") or video_dir.name), path, meta
 
 

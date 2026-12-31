@@ -1381,3 +1381,23 @@ def test_theater_cap_does_not_apply_in_fullscreen():
     css = (STATIC_DIR / "app.css").read_text()
     assert ".watch-layout.theater .player-wrap:not(:fullscreen) video" in css
     assert ".watch-layout.theater .player-wrap video" not in css
+
+
+def test_theater_keeps_readable_text_and_playlist_width():
+    from ytop.web.app import STATIC_DIR
+
+    css = (STATIC_DIR / "app.css").read_text()
+    rule = (
+        ".watch-layout.theater .watch-main > :not(.player-wrap),\n"
+        ".watch-layout.theater .watch-side {"
+    )
+    assert rule in css
+    block = css.split(rule, 1)[1].split("}", 1)[0]
+    assert "width: 100%" in block
+    assert "max-width: 820px" in block
+    assert "margin-inline: auto" in block
+    # The selectors rely on this markup: the player is a direct child of
+    # .watch-main (so it is the one left full width), the playlist is .watch-side.
+    html = (STATIC_DIR.parent / "templates" / "watch.html").read_text()
+    assert '<section class="watch-main">\n    <div class="player-wrap"' in html
+    assert '<aside class="watch-side">' in html

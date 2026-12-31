@@ -5,6 +5,7 @@ from ytop.libraries import _probe
 from ytop.tags import (
     UNCATEGORIZED,
     Tag,
+    TagEdits,
     TagInput,
     TagStore,
     apply_edits,
@@ -224,6 +225,18 @@ def test_rename_cycle_through_a_chain_is_broken(tmp_path):
     assert edits.renames == {"b1": "C1", "c1": "A1"}
     for key in ("a1", "b1", "c1"):
         assert apply_edits("P", [Tag(key, key)], edits)[0].key == "a1"
+
+
+def test_rename_chain_is_capped(tmp_path):
+    store = TagStore(make_library(tmp_path))
+    for i in range(12):
+        store.rename(f"k{i}", f"K{i + 1}")
+    edits = store.read()
+    assert edits.renames == {f"k{i}": f"K{i + 1}" for i in range(12)}
+    assert apply_edits("P", [Tag("k0", "K0")], edits) == [Tag("k8", "K8")]
+    assert apply_edits("P", [Tag("k4", "K4")], edits) == [Tag("k12", "K12")]
+    loop = TagEdits(renames={"a1": "B1", "b1": "A1"})
+    assert len(apply_edits("P", [Tag("a1", "A1")], loop)) == 1
 
 
 def test_derived_label_is_trimmed_like_its_key():

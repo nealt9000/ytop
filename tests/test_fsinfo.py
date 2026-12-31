@@ -55,6 +55,7 @@ def test_fs_info_windows_fat32_and_exfat(monkeypatch):
     monkeypatch.setattr(fsinfo.sys, "platform", "win32")
     for name, expect, limit in [
         ("FAT32", "vfat", FAT32_MAX_FILE),
+        ("FAT", "vfat", FAT32_MAX_FILE),
         ("exFAT", "exfat", None),
         ("NTFS", "ntfs", None),
         ("ReFS", "refs", None),
@@ -62,8 +63,6 @@ def test_fs_info_windows_fat32_and_exfat(monkeypatch):
         monkeypatch.setattr(fsinfo, "_windows_fstype", lambda p, n=name: n)
         info = fs_info(Path("D:/"))
         assert (info.fstype, info.max_file_bytes) == (expect, limit)
-    monkeypatch.setattr(fsinfo, "_windows_fstype", lambda p: "FAT")
-    assert fs_info(Path("D:/")).fstype == "vfat"
 
 
 def test_fs_info_errors_unknown(monkeypatch):

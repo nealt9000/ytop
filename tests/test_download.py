@@ -1455,3 +1455,69 @@ def test_download_retry_keeps_the_chosen_height(tmp_path: Path, real_probe, monk
     assert failed == ["vid1"]
     assert [i.status for i in result.items] == ["downloaded"]
     assert _stored_height(result, "vid1") == 720
+
+
+def _only_video_height(entry: ProbedItem, height: int) -> None:
+    audio = next(f for f in entry.info["formats"] if f.get("vcodec") == "none")
+    entry.info["formats"] = [
+        {"format_id": f"av{height}", "vcodec": "av01.0.05M.08",
+         "acodec": "none", "height": height, "width": height * 16 // 9,
+         "fps": 24, "ext": "webm"},
+        audio,
+    ]
+
+
+def test_non_shared_retry_reselects_below_first_choice(
+    tmp_path: Path, real_probe, monkeypatch
+):
+    calls, state, _ = real_probe
+    monkeypatch.setattr(download_mod.time, "sleep", lambda s: None)
+    entry = _with_heights(item(1, "vid1"), 720)
+    state["items"] = [entry]
+    failed = []
+
+    def fail_once(video_id, template):
+        if not failed:
+            failed.append(video_id)
+            _only_video_height(entry, 240)
+            raise DownloadError("HTTP Error 403: Forbidden")
+
+    state["on_download"] = fail_once
+    result = download_mod.fetch_playlist(
+        "PL1", Config(), library_root=make_library(tmp_path).root,
+        max_height=720, target_mb_per_hour=0,
+    )
+    assert failed == ["vid1"]
+    assert calls == ["vid1"]
+    assert [i.status for i in result.items] == ["downloaded"]
+    assert _stored_height(result, "vid1") == 240
+
+
+def test_video_quality_upgrade_retry_unchanged(
+    tmp_path: Path, real_probe, monkeypatch
+):
+    calls, state, _ = real_probe
+    monkeypatch.setattr(download_mod.time, "sleep", lambda s: None)
+    entry = item(1, "vid1")
+    state["items"] = [entry]
+    root = make_library(tmp_path).root
+    download_mod.fetch_playlist("PL1", Config(), library_root=root)
+    _with_heights(state["items"][0], 720)
+    calls.clear()
+    failed = []
+
+    def fail_once(video_id, template):
+        if not failed:
+            failed.append(video_id)
+            _only_video_height(state["items"][0], 480)
+            raise DownloadError("HTTP Error 403: Forbidden")
+
+    state["on_download"] = fail_once
+    result = download_mod.fetch_playlist(
+        "PL1", Config(), library_root=root, upgrade=True,
+        max_height=720, target_mb_per_hour=0,
+    )
+    assert failed == ["vid1"]
+    assert calls == ["vid1"]
+    assert [i.status for i in result.items] == ["downloaded"]
+    assert _stored_height(result, "vid1") == 480

@@ -32,6 +32,7 @@ from ..transcripts.fetch import (
 )
 from . import runner as ytdlp_runner
 from .formats import (
+    Selection,
     allocate_efficient,
     audio_family,
     audio_is_auto_dubbed,
@@ -121,6 +122,10 @@ def _ytdlp_download(url: str, opts: dict) -> None:
 
 class FatLimitError(DownloadError):
     """The selected rendition cannot be stored on a FAT32 destination."""
+
+
+class _HeightFloorKept(Exception):
+    """A retry no longer offers the stored height: keep the existing file."""
 
 
 def media_destination(layout: LibraryLayout, playlist_id: str) -> Path:
@@ -233,6 +238,7 @@ def _download_media(
     cancel: Callable[[], bool] | None = None,
     preserve_audio: bool = False,
     max_height: int | None = None,
+    height_floor: int | None = None,
     repointed: list[Path] | None = None,
 ) -> tuple[Path, str]:
     video_dir = video_directory(layout, playlist_id, item.id)
@@ -262,9 +268,21 @@ def _download_media(
                 cap = item.selection.video.get("height") or max_height
                 info = extract_video_info(item.id, config, layout.root)
                 item.info = info
-                item.selection = select_format(
+                selection = select_format(
                     info, config.audio_language, cap, preserve_audio=preserve_audio
                 )
+                if (height_floor is not None
+                        and (selection.video.get("height") or 0) < height_floor
+                        and find_media(layout, video_dir) is not None):
+                    selection = _select_at_least(
+                        info, config.audio_language, height_floor, preserve_audio
+                    )
+                    if selection is None:
+                        shutil.rmtree(partial, ignore_errors=True)
+                        raise _HeightFloorKept
+                item.selection = selection
+            except _HeightFloorKept:
+                raise
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
                 break
@@ -700,6 +718,31 @@ def _keep_or_reread_existing(
     return None
 
 
+def _select_at_least(
+    info: dict, audio_language: str, floor: int, preserve_audio: bool
+) -> Selection | None:
+    """The smallest selection at ``floor`` or taller, or ``None``."""
+    heights = {f.get("height") for f in info.get("formats") or []}
+    for height in sorted(h for h in heights if isinstance(h, int) and h >= floor):
+        selection = select_format(
+            info, audio_language, height, preserve_audio=preserve_audio
+        )
+        if (selection.video.get("height") or 0) >= floor:
+            return selection
+    return None
+
+
+def _shared_audio_height_floor(
+    item: ProbedItem, vdir: Path, preserve_audio: bool
+) -> int | None:
+    """The stored height a shared-copy upgrade for high-quality audio must not
+    go below, also when a retry reads a different format list."""
+    copy = item.shared_from
+    if not (preserve_audio and copy is not None and not copy.owner_preserve_audio):
+        return None
+    return _stored_height(vdir)
+
+
 def _shared_upgrade_wanted(
     item: ProbedItem, vdir: Path, preserve_audio: bool, audio_language: str
 ) -> bool:
@@ -840,6 +883,7 @@ def _process_item_body(
     title = item.title or item.id
     playlist_id = str(playlist.get("id") or "")
     vdir = video_directory(layout, playlist_id, item.id)
+    height_floor: int | None = None
     if upgrade and not force and not item.error and item.selection is not None:
         media = find_media(layout, vdir)
         stored = _stored_height(vdir) if media is not None else None
@@ -854,6 +898,7 @@ def _process_item_body(
           and item.selection is not None):
         media = find_media(layout, vdir)
         if media is not None:
+            height_floor = _shared_audio_height_floor(item, vdir, preserve_audio)
             if not _shared_upgrade_wanted(item, vdir, preserve_audio,
                                           config.audio_language):
                 return _keep_existing(item, layout, playlist_id, vdir, media, lock,
@@ -911,8 +956,13 @@ def _process_item_body(
             item, layout, playlist_id, config, force, lock,
             quiet=quiet, progress=progress, cancel=cancel,
             preserve_audio=preserve_audio, max_height=max_height,
-            repointed=repointed,
+            height_floor=height_floor, repointed=repointed,
         )
+    except _HeightFloorKept:
+        # Only raised while the file is there: the same outcome as R6 on the
+        # first attempt.
+        return _keep_existing(item, layout, playlist_id, vdir,
+                              find_media(layout, vdir), lock, quiet=quiet)
     except JobCancelled:
         raise
     except Exception as exc:  # noqa: BLE001 - keep metadata and other items

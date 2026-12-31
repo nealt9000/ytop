@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from yt_dlp.utils import DownloadError
 
 from factories import library_set, make_library
 from test_download import fake_network, item  # noqa: F401 - fixture reuse
@@ -680,6 +681,101 @@ def test_audio_upgrade_without_the_stored_height_keeps_the_file(
         meta = _meta(layout, pid, "vidS")
         assert meta["files"]["media"] == before
         assert meta["format"]["height"] == 1080
+
+
+def _video_at(height: int) -> dict:
+    return {"format_id": f"v{height}", "vcodec": "av01.0.08M.08",
+            "acodec": "none", "height": height, "width": height * 16 // 9,
+            "fps": 30, "ext": "webm"}
+
+
+def _audio_upgrade_retry(tmp_path, two_playlists, monkeypatch, retry_heights,
+                         first_heights=(1080,)):
+    calls, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    state["pl"] = "PL1"
+    entry = item(1, "vidS")
+    video_240, audio_low = entry.info["formats"]
+    entry.info["formats"] = [video_240, audio_low, TALL]
+    state["items"] = [entry]
+    download_mod.fetch_playlist("PL1", Config(), library_root=layout.root)
+    _add(layout.root, state, "PL2", ["vidS"])
+    calls.clear()
+    probe = _review(layout.root, state, "PL3", ["vidS"])
+    state["items"][0].info["formats"] = [video_240, audio_low, RICH_AUDIO] + [
+        _video_at(h) for h in first_heights
+    ]
+    failed: list[str] = []
+
+    def fail_once(video_id, template):
+        if not failed:
+            failed.append(video_id)
+            Path(template).parent.joinpath("video.webm.part").write_bytes(b"x")
+            state["items"][0].info["formats"] = (
+                [video_240, audio_low, RICH_AUDIO]
+                + [_video_at(h) for h in retry_heights]
+            )
+            raise DownloadError("HTTP Error 403: Forbidden")
+
+    state["on_download"] = fail_once
+    monkeypatch.setattr(download_mod.time, "sleep", lambda s: None)
+    owner_before = _meta(layout, "PL1", "vidS")
+    referrer_before = _meta(layout, "PL2", "vidS")
+    media = find_media(layout, layout.video_meta_dir("PL1", "vidS"))
+    assert media is not None
+    media_before = media.read_bytes()
+    cap = max(first_heights) if max(first_heights) > 1080 else 360
+    result = download_mod.download_probe(
+        probe, Config(), library_root=layout.root,
+        quality=f"{cap}p", max_height=cap, preserve_audio=True, upgrade_shared=True,
+    )
+    return (layout, calls, failed, result, media, media_before,
+            owner_before, referrer_before)
+
+
+@pytest.mark.parametrize(("retry_heights", "expected"), [
+    ((720, 1080, 1440), 1080),
+    ((720, 1440, 2160), 1440),  # the nearest taller one, not the native maximum
+])
+def test_audio_upgrade_retry_respects_stored_height_floor(
+    tmp_path, two_playlists, monkeypatch, retry_heights, expected
+):
+    layout, calls, failed, result, *_ = _audio_upgrade_retry(
+        tmp_path, two_playlists, monkeypatch, retry_heights
+    )
+
+    assert failed == ["vidS"]
+    assert calls == ["vidS"]
+    assert result.items[0].status == "downloaded"
+    owner, referrer = _meta(layout, "PL1", "vidS"), _meta(layout, "PL2", "vidS")
+    assert owner["files"]["media"] == referrer["files"]["media"]
+    assert _meta(layout, "PL3", "vidS")["files"]["media"] == owner["files"]["media"]
+    assert owner["format"]["height"] == referrer["format"]["height"] == expected
+    assert owner["format"]["audio_id"] == referrer["format"]["audio_id"] == "251"
+    assert len(_media_files(layout.root)) == 1
+
+
+@pytest.mark.parametrize("first_heights", [(1080,), (1440,)])
+def test_audio_upgrade_retry_below_stored_height_keeps_file(
+    tmp_path, two_playlists, monkeypatch, first_heights
+):
+    (layout, calls, failed, result, media, media_before, owner_before,
+     referrer_before) = _audio_upgrade_retry(
+        tmp_path, two_playlists, monkeypatch, (720,), first_heights
+    )
+
+    assert failed == ["vidS"]
+    assert calls == []
+    assert result.items[0].status == "skipped"
+    assert result.items[0].error is None
+    assert not layout.partial_dir("vidS").exists()
+    assert media.read_bytes() == media_before
+    assert _meta(layout, "PL1", "vidS") == owner_before
+    assert _meta(layout, "PL2", "vidS") == referrer_before
+    added = _meta(layout, "PL3", "vidS")
+    assert added["files"]["media"] == owner_before["files"]["media"]
+    assert added["format"] == owner_before["format"]
+    assert len(_media_files(layout.root)) == 1
 
 
 def test_adding_a_shared_playlist_scans_the_library_a_fixed_number_of_times(

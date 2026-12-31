@@ -1367,6 +1367,9 @@ def test_theater_key_storage_and_layout():
 
     js = (STATIC_DIR / "js" / "player.js").read_text()
     assert 'event.key !== "t"' in js
+    assert "event.repeat" in js
+    assert "event.defaultPrevented" in js
+    assert 'document.querySelector("dialog[open]")' in js
     assert '"ytop.theater"' in js
     css = (STATIC_DIR / "app.css").read_text()
     assert ".watch-layout.theater" in css

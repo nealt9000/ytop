@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from factories import add_playlist, make_library
+from factories import add_playlist, library_set, make_library
 from ytop.layout import LibraryLayout
+from ytop.web.library import Library
 from ytop.yt.metadata import read_json, write_json
 from ytop.yt.shared import MediaIndex, SharedCopy, below_choice, copy_video_meta
 
@@ -144,3 +145,275 @@ def test_cached_index_looks_up_only_bumped_videos(layout: LibraryLayout, monkeyp
     (layout.media_root / ref).unlink()
     shared.bump(layout.root, "vidN")
     assert shared.cached_index(layout)[1].find("vidN") is None
+
+
+def test_create_playlist_bumps_new_references(layout: LibraryLayout, monkeypatch):
+    from ytop.yt import shared
+
+    library = Library(library_set(layout))
+    _, first = shared.cached_index(layout)
+    assert first.find("vidS").playlists == ((PL1, "First"),)
+
+    monkeypatch.setattr(shared.MediaIndex, "build", None)  # no full rescan
+    local_id = library.create_playlist("Mix", [(PL1, "vidS")])
+    assert local_id is not None
+
+    copy = shared.cached_index(layout)[1].find("vidS")
+    assert copy is not None
+    assert copy.owner_id == PL1
+    assert sorted(copy.playlists) == sorted([(PL1, "First"), (local_id, "Mix")])
+
+
+def test_remove_reference_playlist_bumps_its_videos(
+    layout: LibraryLayout, monkeypatch
+):
+    from ytop.yt import shared
+
+    library = Library(library_set(layout))
+    local_id = library.create_playlist("Mix", [(PL1, "vidS")])
+    assert local_id is not None
+    _, cached = shared.cached_index(layout)
+    assert sorted(cached.find("vidS").playlists) == sorted(
+        [(PL1, "First"), (local_id, "Mix")]
+    )
+
+    monkeypatch.setattr(shared.MediaIndex, "build", None)
+    assert library.remove_playlist(local_id)
+
+    copy = shared.cached_index(layout)[1].find("vidS")
+    assert copy is not None
+    assert copy.owner_id == PL1
+    assert copy.playlists == ((PL1, "First"),)
+
+
+def test_remove_owner_playlist_bumps_transferred_media(
+    layout: LibraryLayout, monkeypatch
+):
+    from ytop.yt import shared
+
+    library = Library(library_set(layout))
+    local_id = library.create_playlist("Mix", [(PL1, "vidS")])
+    assert local_id is not None
+    _, cached = shared.cached_index(layout)
+    old_ref = cached.find("vidS").relative_media
+
+    monkeypatch.setattr(shared.MediaIndex, "build", None)
+    assert library.remove_playlist(PL1)
+
+    copy = shared.cached_index(layout)[1].find("vidS")
+    assert copy is not None
+    assert copy.owner_id == local_id
+    assert copy.owner_title == "Mix"
+    assert copy.relative_media != old_ref
+    assert (layout.media_root / copy.relative_media).is_file()
+    assert copy.playlists == ((local_id, "Mix"),)
+
+
+def test_remove_owner_video_bumps_transferred_media(
+    layout: LibraryLayout, monkeypatch
+):
+    from ytop.yt import shared
+
+    library = Library(library_set(layout))
+    local_id = library.create_playlist("Mix", [(PL1, "vidS")])
+    assert local_id is not None
+    _, cached = shared.cached_index(layout)
+    old_ref = cached.find("vidS").relative_media
+
+    monkeypatch.setattr(shared.MediaIndex, "build", None)
+    assert library.remove_video(PL1, "vidS")
+
+    copy = shared.cached_index(layout)[1].find("vidS")
+    assert copy is not None
+    assert copy.owner_id == local_id
+    assert copy.relative_media != old_ref
+    assert copy.playlists == ((local_id, "Mix"),)
+
+
+def test_reorder_video_bumps_renamed_media(tmp_path: Path, monkeypatch):
+    from ytop.yt import shared
+
+    layout = make_library(tmp_path / "home", "Laptop")
+    add_playlist(
+        layout, PL1, "First", [("vidA", "Video A"), ("vidB", "Video B")]
+    )
+    _, cached = shared.cached_index(layout)
+    before = {
+        vid: cached.find(vid).relative_media for vid in ("vidA", "vidB")
+    }
+
+    monkeypatch.setattr(shared.MediaIndex, "build", None)
+    assert Library(library_set(layout)).reorder_video(PL1, "vidB", "up")
+
+    updated = shared.cached_index(layout)[1]
+    for vid in ("vidA", "vidB"):
+        meta = read_json(layout.video_meta_dir(PL1, vid) / "meta.json")
+        copy = updated.find(vid)
+        assert copy is not None
+        assert copy.relative_media == meta["files"]["media"]
+        assert copy.relative_media != before[vid]
+
+
+def _two_libraries(tmp_path: Path):
+    """PL1 = [vidS] on the default library, another library holding nothing."""
+    from ytop.layout import init_library
+    from ytop.libraries import LibrarySet
+
+    home = make_library(tmp_path / "home", "Laptop")
+    add_playlist(home, PL1, "First", [("vidS", "Shared")])
+    usb_root = tmp_path / "usb" / "YTOP"
+    init_library(usb_root, "Blue stick")
+    libs = LibrarySet(home.root, detect=False)
+    return home, LibraryLayout(usb_root), Library(libs), libs.add_folder(usb_root, "Blue stick")
+
+
+def _cached_owner(layout: LibraryLayout, monkeypatch, video_id: str = "vidS"):
+    """The cached index's owner of ``video_id``, without a full rescan."""
+    from ytop.yt import shared
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shared.MediaIndex, "build", None)
+        copy = shared.cached_index(layout)[1].find(video_id)
+    return None if copy is None else copy.owner_id
+
+
+@pytest.mark.parametrize("same_device", [True, False])
+def test_move_bumps_source_and_destination(
+    tmp_path: Path, monkeypatch, same_device: bool,
+):
+    from ytop.web import fsops
+    from ytop.yt import shared
+
+    monkeypatch.setattr(fsops, "_same_device", lambda first, second: same_device)
+    home, usb, library, usb_ref = _two_libraries(tmp_path)
+    assert shared.cached_index(home)[1].find("vidS") is not None
+    assert shared.cached_index(usb)[1].find("vidS") is None
+
+    fsops.move_playlist(library, PL1, usb_ref.id, lambda update: None)
+
+    assert _cached_owner(home, monkeypatch) is None
+    assert _cached_owner(usb, monkeypatch) == PL1
+
+
+@pytest.mark.parametrize(
+    ("same_device", "broken"),
+    [(True, "_place_staged"), (True, "sync_playlist_files"),
+     (False, "sync_playlist_files")],
+)
+def test_move_that_fails_to_finish_still_bumps(
+    tmp_path: Path, monkeypatch, same_device: bool, broken: str,
+):
+    from ytop.web import fsops
+    from ytop.yt import shared
+
+    def fail(*args):
+        raise OSError("stick yanked")
+
+    monkeypatch.setattr(fsops, "_same_device", lambda first, second: same_device)
+    home, usb, library, usb_ref = _two_libraries(tmp_path)
+    assert shared.cached_index(home)[1].find("vidS") is not None
+    assert shared.cached_index(usb)[1].find("vidS") is None
+    monkeypatch.setattr(fsops, broken, fail)
+
+    with pytest.raises(fsops.PublishedError):
+        fsops.move_playlist(library, PL1, usb_ref.id, lambda update: None)
+
+    if same_device:
+        assert _cached_owner(home, monkeypatch) is None
+    if broken == "sync_playlist_files":
+        assert _cached_owner(usb, monkeypatch) == PL1
+
+
+def test_create_from_another_library_bumps_when_an_import_fails(
+    tmp_path: Path, monkeypatch,
+):
+    """The playlist is already live when its copied media is published."""
+    from ytop.web import library as library_mod
+    from ytop.yt import shared
+
+    home, usb, library, usb_ref = _two_libraries(tmp_path)
+    add_playlist(usb, "PL2", "Second", [("vidL", "Local")])
+    assert shared.cached_index(usb)[1].find("vidL") is not None
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(library_mod, "publish_download", fail)
+    with pytest.raises(OSError, match="disk full"):
+        library.create_playlist(
+            "Mix", [("PL2", "vidL"), (PL1, "vidS")], usb_ref.id
+        )
+
+    monkeypatch.setattr(shared.MediaIndex, "build", None)
+    copy = shared.cached_index(usb)[1].find("vidL")
+    assert "Mix" in [title for _, title in copy.playlists]
+
+
+def test_removal_that_fails_part_way_still_bumps(
+    layout: LibraryLayout, monkeypatch
+):
+    from ytop.web import library as library_mod
+    from ytop.yt import shared
+
+    library = Library(library_set(layout))
+    assert shared.cached_index(layout)[1].find("vidS") is not None
+    real = library_mod.shutil.rmtree
+
+    def delete_then_fail(path, *args, **kwargs):
+        real(path, *args, **kwargs)
+        raise OSError("stick yanked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library_mod.shutil, "rmtree", delete_then_fail)
+        with pytest.raises(OSError):
+            library.remove_video(PL1, "vidS")
+
+    assert _cached_owner(layout, monkeypatch) is None
+
+
+@pytest.mark.parametrize("crash", ["media renamed", "meta renamed"])
+def test_reconciled_move_bumps_the_source(
+    tmp_path: Path, monkeypatch, crash: str,
+):
+    """A stick seen again in the same process, with a cached index from during
+    (media renamed back) or before (meta renamed) the interrupted move."""
+    import os
+
+    from ytop.web import fsops
+    from ytop.yt import shared
+
+    monkeypatch.setattr(fsops, "_same_device", lambda first, second: True)
+    home, usb, library, usb_ref = _two_libraries(tmp_path)
+    assert shared.cached_index(home)[1].find("vidS") is not None
+    source = home.playlist_meta_dir(PL1)
+    target = usb.playlist_meta_dir(PL1)
+    staged: list[Path] = []
+    rename = os.rename
+
+    def power_cut(src, dst):
+        if crash == "media renamed" and Path(src) == source:
+            raise SystemExit("power cut")
+        rename(src, dst)
+        if crash == "meta renamed" and Path(src) == source:
+            raise SystemExit("power cut")
+
+    write = fsops._write_journal
+
+    def record(spec):
+        staged.append(spec.staging)
+        write(spec)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fsops, "_write_journal", record)
+        patch.setattr(os, "rename", power_cut)
+        with pytest.raises(SystemExit):
+            fsops.move_playlist(library, PL1, usb_ref.id, lambda update: None)
+    if crash == "media renamed":
+        shared.bump(home.root, "vidS")  # looked up during the half move
+        shared.cached_index(home)
+
+    fsops.reconcile_move(source=source, target=target, staging=staged[0])
+
+    assert _cached_owner(home, monkeypatch) == (
+        PL1 if crash == "media renamed" else None
+    )

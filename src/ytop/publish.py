@@ -202,6 +202,7 @@ def _rewrite_refs(layout: LibraryLayout, mapping: dict[str, str]) -> list[Path]:
     rewritten: list[Path] = []
     if not mapping:
         return rewritten
+    changed: set[str] = set()
     for _, _, path, meta in iter_video_metas(layout):
         files = meta.get("files")
         if not isinstance(files, dict):
@@ -213,6 +214,9 @@ def _rewrite_refs(layout: LibraryLayout, mapping: dict[str, str]) -> list[Path]:
                 files["media"] = new
                 write_json(path, meta)
                 rewritten.append(path)
+                video_id = str(meta.get("id") or path.parent.name)
+                if video_id:
+                    changed.add(video_id)
     for path, doc in _iter_playlists(layout):
         folder = doc.get("folder")
         if isinstance(folder, str) and folder:
@@ -220,6 +224,12 @@ def _rewrite_refs(layout: LibraryLayout, mapping: dict[str, str]) -> list[Path]:
             if new != folder:
                 doc["folder"] = new
                 write_json(path, doc)
+    if changed:
+        # Refs moved: the cached media index must look these ids up again.
+        from ytop.yt.shared import bump  # lazy: shared imports publish
+
+        for video_id in changed:
+            bump(layout.root, video_id)
     return rewritten
 
 

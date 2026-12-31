@@ -39,7 +39,15 @@ from ..transcripts.store import index_playlist_dir
 from ..transcripts.store import remove_playlist as remove_playlist_index
 from ..yt.metadata import fsync_dir, human_bytes, read_json, write_json
 from ..yt.probe import JobCancelled
-from .library import Library, Record, _audio_home, _media_ref, _reference_map
+from .library import (
+    Library,
+    Record,
+    _audio_home,
+    _bump_videos,
+    _entry_ids,
+    _media_ref,
+    _reference_map,
+)
 
 log = logging.getLogger(__name__)
 
@@ -670,6 +678,7 @@ def _rewrite_refs(meta_dir: Path, plan: FinishSpec) -> None:
 
 def _finish_destination(plan: FinishSpec) -> None:
     layout = plan.dest_layout
+    _bump_videos(layout, _entry_ids(read_json(plan.target_meta / "playlist.json") or {}))
     report = sync_playlist_files(layout, plan.playlist_id)
     for error in report.errors:
         log.warning("move %s: %s", plan.playlist_id, error)
@@ -805,6 +814,7 @@ def _rename_move(
                     os.rename(plan.dest_media, owned_dir)
                     _synced(plan.dest_media.parent, owned_dir.parent)
                 raise
+            _bump_videos(source.layout, plan.video_ids)
         except Exception:
             _drop_staging(plan.staging, meta_root)
             raise
@@ -996,6 +1006,10 @@ def _reconcile_journal(
             ):
                 os.rename(dest_media, source_media)
                 _synced(dest_media.parent, source_media.parent)
+                _bump_videos(
+                    LibraryLayout(spec.source_root),
+                    _entry_ids(read_json(source / "playlist.json") or {}),
+                )
         elif dest_media.is_dir() and is_within(dest_media, spec.dest_layout.media_root):
             if _owner_marker(dest_media, spec.staging).is_file():
                 # A complete copy published without its metadata; the
@@ -1019,6 +1033,8 @@ def _reconcile_journal(
             "playlist was left where it was",
         )
     if target_ok and not source_ok and spec.mode == "rename":
+        source_layout = LibraryLayout(spec.source_root)
+        _bump_videos(source_layout, _entry_ids(read_json(target / "playlist.json") or {}))
         try:
             _rewrite_refs(target, spec)
             _place_staged(spec)

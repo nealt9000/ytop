@@ -62,7 +62,7 @@ from ..yt.metadata import (
     remove_media,
     write_json,
 )
-from ..yt.shared import copy_video_meta
+from ..yt.shared import bump, copy_video_meta
 from .render import (
     description_html,
     format_date,
@@ -104,6 +104,19 @@ def _safe_relative(base: Path, relative: str | None) -> Path | None:
         return None
     return candidate
 
+
+
+def _entry_ids(doc: dict) -> list[str]:
+    return [
+        str(row["id"]) for row in doc.get("entries") or []
+        if isinstance(row, dict) and row.get("id")
+    ]
+
+
+def _bump_videos(layout: LibraryLayout, video_ids: Iterable[str]) -> None:
+    """Have the cached media index look these videos up again."""
+    for video_id in dict.fromkeys(video_ids):
+        bump(layout.root, video_id)
 
 
 def directory_bytes(path: Path) -> int:
@@ -1254,8 +1267,11 @@ class Library:
         layout = ref.layout
         with PUBLISH_LOCK:
             video_ids = self._owned_video_ids(layout, playlist_id)
-            self._release_media(layout, doc, video_ids, delete=True)
-            shutil.rmtree(meta_dir)
+            try:
+                self._release_media(layout, doc, video_ids, delete=True)
+                shutil.rmtree(meta_dir)
+            finally:
+                _bump_videos(layout, [*video_ids, *_entry_ids(doc)])
             folder = doc.get("folder")
             if folder:
                 media_folder = layout.media_root / str(folder)
@@ -1351,13 +1367,16 @@ class Library:
             updated["entries"] = self._renumber(remaining)
             updated["video_count"] = len(remaining)
             updated["updated_at"] = now_iso()
-            write_json(meta_dir / "playlist.json", updated)
+            try:
+                write_json(meta_dir / "playlist.json", updated)
 
-            video_dir = self._video_dir(layout, playlist_id, video_id)
-            if video_dir is not None and video_dir.is_dir():
-                self._release_media(layout, doc, [video_id], delete=True)
-                shutil.rmtree(video_dir)
-            sync_playlist_files(layout, playlist_id)
+                video_dir = self._video_dir(layout, playlist_id, video_id)
+                if video_dir is not None and video_dir.is_dir():
+                    self._release_media(layout, doc, [video_id], delete=True)
+                    shutil.rmtree(video_dir)
+                sync_playlist_files(layout, playlist_id)
+            finally:
+                _bump_videos(layout, [video_id])
         self._drop_previews(layout, playlist_id, video_id)
         remove_video_index(layout, playlist_id, video_id)
         return True
@@ -1566,6 +1585,7 @@ class Library:
                 publish_download(layout, playlist_id, video_id, staged)
         finally:
             shutil.rmtree(imports_dir, ignore_errors=True)
+            _bump_videos(layout, [video_id for _, video_id in selections])
         return playlist_id
 
     def _stage_imports(

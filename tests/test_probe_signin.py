@@ -289,3 +289,28 @@ def test_signed_in_read_skips_quick_analysis(fake_analyse, monkeypatch):
     fake_analyse.script = _age_gated_unless_signed_in
     analyse_with_fallback("vid", Config(age_gate_browser="firefox", quick_analysis=True))
     assert seen == [(None, True), ("firefox", False)]
+
+
+def test_playlist_signed_in_bot_check_does_not_stop_the_run(fake_analyse, monkeypatch):
+    entries = [{"id": "aged", "title": "A"}, {"id": "plain", "title": "P"}]
+    monkeypatch.setattr(
+        probe_mod, "extract_playlist_info",
+        lambda value, config, limit=None, cache_root=None: (
+            value, {"id": "PL1", "title": "List", "entries": entries}
+        ),
+    )
+
+    def script(vid, proxy, signin):
+        if vid == "aged":
+            return (
+                ProbeError("Sign in to confirm you're not a bot")
+                if signin else ProbeError(AGE)
+            )
+        return _info(vid)
+
+    fake_analyse.script = script
+    result = probe_playlist("PL1", Config(age_gate_browser="firefox"), probe_jobs=1)
+    aged, plain = result.items
+    assert aged.error_kind == "age_restricted"
+    assert result.bot_blocked is False
+    assert plain.error is None and plain.info["id"] == "plain"

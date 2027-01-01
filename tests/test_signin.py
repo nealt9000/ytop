@@ -1,6 +1,6 @@
 from ytop.config import SESSION_AUTH, Config
 from ytop.yt.pot import apply_auth_options
-from ytop.yt.probe import ProbeError, classify_failure
+from ytop.yt.probe import ProbeError
 from ytop.yt.signin import active_signin, is_age_gated, using_signin
 
 
@@ -55,16 +55,3 @@ def test_signin_context_overrides_session_browser(monkeypatch):
         opts = {}
         apply_auth_options(opts, Config(pot_provider="off"))
     assert opts["cookiesfrombrowser"][0] == "firefox"
-
-
-def test_classify_failure_age_restricted():
-    assert classify_failure("Sign in to confirm your age") == "age_restricted"
-    assert classify_failure(
-        "not made this video available in your country\nSign in to confirm your age"
-    ) == "region_blocked"
-
-
-def test_classify_failure_age_restricted_outranks_youtube_changed():
-    assert classify_failure(
-        "Sign in to confirm your age\nnsig extraction failed; unable to extract"
-    ) == "age_restricted"

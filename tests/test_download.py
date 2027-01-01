@@ -1521,3 +1521,34 @@ def test_video_quality_upgrade_retry_unchanged(
     assert calls == ["vid1"]
     assert [i.status for i in result.items] == ["downloaded"]
     assert _stored_height(result, "vid1") == 480
+
+
+def test_fetch_playlist_age_gated_video_fails_others_download(
+    tmp_path: Path, real_probe, monkeypatch,
+):
+    from ytop.yt import probe as probe_mod
+    from ytop.yt.probe import ProbeError
+
+    calls, state, extracted = real_probe
+    state["items"] = [item(1, "aged"), item(2, "plain")]
+
+    def video(video_id, config, cache_root=None, **kwargs):
+        extracted.append(video_id)
+        if video_id == "aged":
+            raise ProbeError(
+                "ERROR: [youtube] aged: Sign in to confirm your age. "
+                "This video may be inappropriate for some users."
+            )
+        return dict(next(i.info for i in state["items"] if i.id == video_id))
+
+    monkeypatch.setattr(probe_mod, "extract_video_info", video)
+    monkeypatch.setattr(download_mod, "extract_video_info", video)
+    result = download_mod.fetch_playlist(
+        "PL1", Config(), library_root=make_library(tmp_path).root,
+    )
+    aged, plain = result.items
+    assert aged.status == "failed"
+    assert aged.error_kind == "age_restricted"
+    assert aged.error == "Age-restricted — needs the YTOP sign-in"
+    assert plain.status == "downloaded"
+    assert calls == ["plain"]

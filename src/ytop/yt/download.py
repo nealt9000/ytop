@@ -1109,6 +1109,7 @@ def download_probe(
     fetch_transcripts: bool = True,
     preserve_audio: bool | None = None,
     quality: str | None = None,
+    shared_policy: str | None = None,
     refresh_existing: bool = False,
     upgrade: bool = False,
     upgrade_shared: bool = False,
@@ -1123,7 +1124,9 @@ def download_probe(
 
     ``quality`` (a review choice such as ``"720p"``) is remembered on the
     playlist so the next sync's review starts from it; ``None`` keeps the
-    stored choice.  Videos the probe found already downloaded (``existing``)
+    stored choice.  ``shared_policy`` is the choice ``upgrade_shared`` is
+    judged against when it differs from ``quality``; it is never stored.
+    Videos the probe found already downloaded (``existing``)
     keep their stored details unless ``refresh_existing`` re-reads them
     (``refresh_shared=False`` leaves out files other playlists use too).
 
@@ -1175,7 +1178,9 @@ def download_probe(
         probe.items, index, layout, playlist_id,
         queued=frozenset(i.id for i in probe.items if i.queued_elsewhere),
     )
-    policy = quality if quality is not None else playlist_options.get("quality")
+    policy = shared_policy or (
+        quality if quality is not None else playlist_options.get("quality")
+    )
     for item in probe.items:
         # An upgrade job's own rule decides upgrades there.
         item.upgrade_shared = bool(

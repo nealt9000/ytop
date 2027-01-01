@@ -966,6 +966,8 @@ def reconcile_move(
             _drop_staging(staging, target.parent)
         return ReconcileResult("done", "done", True, None)
     if target_ok and source_ok:
+        if staging is not None:
+            _drop_staging(staging, target.parent)
         return ReconcileResult(
             "published", "failed", False,
             "the playlist was copied to the new location, but the original "

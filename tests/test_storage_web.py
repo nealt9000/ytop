@@ -1352,3 +1352,174 @@ def test_a_move_journal_with_a_path_outside_its_library_is_ignored(tmp_path, bad
     doc.update({"old_folder": "Old", "dest_folder": "New", "refs": {}})
     fsops.journal_path(staging).write_text(json.dumps(doc), encoding="utf-8")
     assert fsops._read_journal(meta, meta, staging) is not None
+
+
+def _tree_snapshot(root: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _both_playlists_exist(tmp_path: Path):
+    """Home and USB both hold PLAYLIST_ID's metadata and media."""
+    home, usb, libs, usb_ref = two_libraries(tmp_path, usb_playlist=False)
+    add_playlist(usb, PLAYLIST_ID, "Stick copy", [("vid1", "Stick video")])
+    return home, usb, libs, usb_ref
+
+
+def _playlist_trees(home, usb) -> dict[str, dict[str, bytes]]:
+    return {
+        "source_meta": _tree_snapshot(home.playlist_meta_dir(PLAYLIST_ID)),
+        "target_meta": _tree_snapshot(usb.playlist_meta_dir(PLAYLIST_ID)),
+        "source_media": _tree_snapshot(home.media_root / "Local"),
+        "target_media": _tree_snapshot(usb.media_root / "Stick copy"),
+    }
+
+
+_PUBLISHED_MESSAGE = (
+    "the playlist was copied to the new location, but the original "
+    "folder is still there; remove it after checking the copy"
+)
+
+
+def test_both_exist_garbage_journal_drops_staging_and_journal(tmp_path: Path):
+    from ytop.web import fsops
+
+    home, usb, _libs, _usb_ref = _both_playlists_exist(tmp_path)
+    before = _playlist_trees(home, usb)
+    staging = usb.meta_root / ".ytopmove-deadbeef"
+    staging.mkdir(parents=True)
+    (staging / "leftover").write_bytes(b"staged")
+    fsops.journal_path(staging).write_text("{garbage", encoding="utf-8")
+
+    result = fsops.reconcile_move(
+        source=home.playlist_meta_dir(PLAYLIST_ID),
+        target=usb.playlist_meta_dir(PLAYLIST_ID),
+        staging=staging,
+    )
+
+    assert result.phase == "published"
+    assert result.status == "failed"
+    assert result.cleanup_complete is False
+    assert result.error == _PUBLISHED_MESSAGE
+    assert not staging.exists()
+    assert not fsops.journal_path(staging).exists()
+    assert _playlist_trees(home, usb) == before
+
+
+def test_both_exist_bad_dest_folder_journal_drops_staging_only(tmp_path: Path):
+    from ytop.web import fsops
+
+    home, usb, _libs, _usb_ref = _both_playlists_exist(tmp_path)
+    before = _playlist_trees(home, usb)
+    outside = tmp_path / "outside-marker"
+    outside.write_bytes(b"untouched")
+    staging = usb.meta_root / ".ytopmove-deadbeef"
+    staging.mkdir(parents=True)
+    fsops.journal_path(staging).write_text(
+        json.dumps({
+            "mode": "rename", "playlist_id": PLAYLIST_ID,
+            "old_folder": "Local", "dest_folder": "../outside", "refs": {},
+        }),
+        encoding="utf-8",
+    )
+
+    result = fsops.reconcile_move(
+        source=home.playlist_meta_dir(PLAYLIST_ID),
+        target=usb.playlist_meta_dir(PLAYLIST_ID),
+        staging=staging,
+    )
+
+    assert result.phase == "published"
+    assert result.status == "failed"
+    assert result.cleanup_complete is False
+    assert result.error == _PUBLISHED_MESSAGE
+    assert not staging.exists()
+    assert not fsops.journal_path(staging).exists()
+    assert outside.read_bytes() == b"untouched"
+    assert _playlist_trees(home, usb) == before
+
+
+def test_both_exist_no_journal_drops_staging(tmp_path: Path):
+    from ytop.web import fsops
+
+    home, usb, _libs, _usb_ref = _both_playlists_exist(tmp_path)
+    staging = usb.meta_root / ".ytopmove-deadbeef"
+    staging.mkdir(parents=True)
+    (staging / "leftover").write_bytes(b"staged")
+
+    result = fsops.reconcile_move(
+        source=home.playlist_meta_dir(PLAYLIST_ID),
+        target=usb.playlist_meta_dir(PLAYLIST_ID),
+        staging=staging,
+    )
+
+    assert result.phase == "published"
+    assert result.cleanup_complete is False
+    assert result.error == _PUBLISHED_MESSAGE
+    assert not staging.exists()
+
+
+def test_neither_exists_garbage_journal_keeps_staging_and_journal(tmp_path: Path):
+    from ytop.web import fsops
+
+    home, usb, _libs, _usb_ref = two_libraries(tmp_path, usb_playlist=False)
+    shutil.rmtree(home.playlist_meta_dir(PLAYLIST_ID))
+    assert not usb.playlist_meta_dir(PLAYLIST_ID).exists()
+    staging = usb.meta_root / ".ytopmove-deadbeef"
+    staging.mkdir(parents=True)
+    (staging / "leftover").write_bytes(b"staged")
+    fsops.journal_path(staging).write_text("{garbage", encoding="utf-8")
+
+    result = fsops.reconcile_move(
+        source=home.playlist_meta_dir(PLAYLIST_ID),
+        target=usb.playlist_meta_dir(PLAYLIST_ID),
+        staging=staging,
+    )
+
+    assert result.phase == "unknown"
+    assert result.cleanup_complete is False
+    assert staging.is_dir()
+    assert (staging / "leftover").read_bytes() == b"staged"
+    assert fsops.journal_path(staging).read_text(encoding="utf-8") == "{garbage"
+
+
+def test_both_exist_staging_none_is_unchanged(tmp_path: Path):
+    from ytop.web import fsops
+
+    home, usb, _libs, _usb_ref = _both_playlists_exist(tmp_path)
+
+    result = fsops.reconcile_move(
+        source=home.playlist_meta_dir(PLAYLIST_ID),
+        target=usb.playlist_meta_dir(PLAYLIST_ID),
+        staging=None,
+    )
+
+    assert result.phase == "published"
+    assert result.status == "failed"
+    assert result.cleanup_complete is False
+    assert result.error == _PUBLISHED_MESSAGE
+
+
+def test_both_exist_foreign_staging_name_is_left_alone(tmp_path: Path):
+    from ytop.web import fsops
+
+    home, usb, _libs, _usb_ref = _both_playlists_exist(tmp_path)
+    staging = usb.meta_root / "keep-me"
+    staging.mkdir(parents=True)
+    (staging / "keep").write_bytes(b"mine")
+    fsops.journal_path(staging).write_text("{garbage", encoding="utf-8")
+
+    result = fsops.reconcile_move(
+        source=home.playlist_meta_dir(PLAYLIST_ID),
+        target=usb.playlist_meta_dir(PLAYLIST_ID),
+        staging=staging,
+    )
+
+    assert result.phase == "published"
+    assert result.cleanup_complete is False
+    assert result.error == _PUBLISHED_MESSAGE
+    assert (staging / "keep").read_bytes() == b"mine"
+    assert fsops.journal_path(staging).read_text(encoding="utf-8") == "{garbage"

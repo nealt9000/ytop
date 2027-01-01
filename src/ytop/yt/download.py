@@ -240,6 +240,7 @@ def _download_media(
     max_height: int | None = None,
     height_floor: int | None = None,
     repointed: list[Path] | None = None,
+    floor_reselect: bool = True,
 ) -> tuple[Path, str]:
     video_dir = video_directory(layout, playlist_id, item.id)
     if not force:
@@ -274,6 +275,9 @@ def _download_media(
                 if (height_floor is not None
                         and (selection.video.get("height") or 0) < height_floor
                         and find_media(layout, video_dir) is not None):
+                    if not floor_reselect:
+                        shutil.rmtree(partial, ignore_errors=True)
+                        raise _HeightFloorKept
                     selection = _select_at_least(
                         info, config.audio_language, height_floor, preserve_audio
                     )
@@ -884,6 +888,7 @@ def _process_item_body(
     playlist_id = str(playlist.get("id") or "")
     vdir = video_directory(layout, playlist_id, item.id)
     height_floor: int | None = None
+    floor_reselect = True
     if upgrade and not force and not item.error and item.selection is not None:
         media = find_media(layout, vdir)
         stored = _stored_height(vdir) if media is not None else None
@@ -892,6 +897,10 @@ def _process_item_body(
             if stored is not None and offered <= stored:
                 return _keep_existing(item, layout, playlist_id, vdir, media, lock,
                                       quiet=quiet)
+            if stored is not None:
+                # Only a taller video is a reason to replace the file.
+                height_floor = stored + 1
+                floor_reselect = False
             # Taller than what is on disk: replace this video's media only.
             force = True
     elif (item.upgrade_shared and not force and not item.error
@@ -903,6 +912,12 @@ def _process_item_body(
                                           config.audio_language):
                 return _keep_existing(item, layout, playlist_id, vdir, media, lock,
                                       quiet=quiet)
+            if height_floor is None:
+                stored = _stored_height(vdir)
+                if stored is not None:
+                    # Video-only upgrade: only a taller video replaces the file.
+                    height_floor = stored + 1
+                    floor_reselect = False
             # Replaces the one shared file, for every playlist using it.
             force = True
     if item.error or item.info is None or item.selection is None:
@@ -957,6 +972,7 @@ def _process_item_body(
             quiet=quiet, progress=progress, cancel=cancel,
             preserve_audio=preserve_audio, max_height=max_height,
             height_floor=height_floor, repointed=repointed,
+            floor_reselect=floor_reselect,
         )
     except _HeightFloorKept:
         # Only raised while the file is there: the same outcome as R6 on the
@@ -1109,6 +1125,7 @@ def download_probe(
     fetch_transcripts: bool = True,
     preserve_audio: bool | None = None,
     quality: str | None = None,
+    shared_policy: str | None = None,
     refresh_existing: bool = False,
     upgrade: bool = False,
     upgrade_shared: bool = False,
@@ -1123,7 +1140,9 @@ def download_probe(
 
     ``quality`` (a review choice such as ``"720p"``) is remembered on the
     playlist so the next sync's review starts from it; ``None`` keeps the
-    stored choice.  Videos the probe found already downloaded (``existing``)
+    stored choice.  ``shared_policy`` is the choice ``upgrade_shared`` is
+    judged against when it differs from ``quality``; it is never stored.
+    Videos the probe found already downloaded (``existing``)
     keep their stored details unless ``refresh_existing`` re-reads them
     (``refresh_shared=False`` leaves out files other playlists use too).
 
@@ -1175,7 +1194,9 @@ def download_probe(
         probe.items, index, layout, playlist_id,
         queued=frozenset(i.id for i in probe.items if i.queued_elsewhere),
     )
-    policy = quality if quality is not None else playlist_options.get("quality")
+    policy = shared_policy or (
+        quality if quality is not None else playlist_options.get("quality")
+    )
     for item in probe.items:
         # An upgrade job's own rule decides upgrades there.
         item.upgrade_shared = bool(

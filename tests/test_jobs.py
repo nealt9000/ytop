@@ -1396,3 +1396,151 @@ def test_start_download_rejects_bad_shared_quality(tmp_path: Path, monkeypatch):
         manager.start_download(job.id, shared_quality="bogus")
     assert manager.get(job.id).status == "ready"
     manager.close()
+
+
+# -- single-video reviews ------------------------------------------------------
+
+
+def _video_playlist(root: Path, playlist_id: str) -> None:
+    from factories import add_playlist
+
+    add_playlist(
+        LibraryLayout(root), playlist_id, f"List {playlist_id}", [],
+    )
+
+
+def test_video_review_marks_a_shared_copy(tmp_path: Path, monkeypatch):
+    from test_web import fake_probe_video
+
+    root = _shared_library(tmp_path)
+    _video_playlist(root, "PL2")
+    monkeypatch.setattr(jobs_module, "probe_video", fake_probe_video)
+    manager = JobManager(root)
+    job = manager.create_video_probe("vid1", target_playlist_id="PL2")
+    job = wait_for(manager, job.id, {"ready"})
+
+    row = job.items[0]
+    assert row.get("existing", False) is False
+    assert row["shared"]["owner_title"] == "List PL1"
+    assert row["shared"]["height"] == 480
+    assert job.existing_count == 0
+    assert job.shared_count == 0
+    manager.close()
+
+
+def test_video_review_marks_a_video_queued_by_another_job(
+    tmp_path: Path, monkeypatch,
+):
+    from test_web import fake_probe_video
+
+    root = _shared_library(tmp_path)
+    _video_playlist(root, "PL2")
+    _video_playlist(root, "PL3")
+    monkeypatch.setattr(jobs_module, "probe_video", fake_probe_video)
+    manager = JobManager(root)
+    other = manager.create_video_probe("vid2", target_playlist_id="PL2")
+    wait_for(manager, other.id, {"ready"})
+    manager._update(
+        other.id, status="queued", items=[{"id": "vid2", "status": "pending"}],
+    )
+    job = manager.create_video_probe("vid2", target_playlist_id="PL3")
+    job = wait_for(manager, job.id, {"ready"})
+
+    row = job.items[0]
+    assert row["queued_elsewhere"] is True
+    assert row["shared"] is None
+    manager.close()
+
+
+def test_video_review_leaves_an_unknown_video_unshared(
+    tmp_path: Path, monkeypatch,
+):
+    from test_web import fake_probe_video
+
+    root = _shared_library(tmp_path)
+    _video_playlist(root, "PL2")
+    monkeypatch.setattr(jobs_module, "probe_video", fake_probe_video)
+    manager = JobManager(root)
+    job = manager.create_video_probe("vid2", target_playlist_id="PL2")
+    job = wait_for(manager, job.id, {"ready"})
+
+    row = job.items[0]
+    assert row["shared"] is None
+    assert row["queued_elsewhere"] is False
+    manager.close()
+
+
+def test_video_review_marks_a_shared_copy_after_a_fixable_retry(
+    tmp_path: Path, monkeypatch,
+):
+    from test_web import fake_probe_video
+
+    root = _shared_library(tmp_path)
+    _video_playlist(root, "PL2")
+    calls = {"n": 0}
+
+    def flaky_probe(video_id, config, **kwargs):
+        calls["n"] += 1
+        result = fake_probe_video(video_id, config, **kwargs)
+        if calls["n"] == 1:
+            item = result.items[0]
+            item.info = None
+            item.selection = None
+            item.error = (
+                "ERROR: [youtube] vid1: Signature extraction failed: "
+                "Some formats may be missing"
+            )
+        return result
+
+    class _AutoFix:
+        available = True
+
+        def fix(self, items, attempt, *, say, cancel=None):
+            return [bool(attempt(item)) for item in items]
+
+    monkeypatch.setattr(jobs_module, "probe_video", flaky_probe)
+    manager = JobManager(root, autoupdate=_AutoFix())
+    job = manager.create_video_probe("vid1", target_playlist_id="PL2")
+    job = wait_for(manager, job.id, {"ready"})
+
+    assert calls["n"] == 2
+    row = job.items[0]
+    assert row["shared"]["owner_title"] == "List PL1"
+    assert row["shared"]["height"] == 480
+    manager.close()
+
+
+def test_video_download_judges_shared_upgrade_by_its_own_quality(
+    tmp_path: Path, monkeypatch,
+):
+    from test_web import fake_probe_video
+
+    monkeypatch.setattr(jobs_module, "probe_video", fake_probe_video)
+    seen: dict = {}
+    monkeypatch.setattr(jobs_module, "download_probe", _recording_download(seen))
+    manager = JobManager(lib_root(tmp_path))
+    job = manager.create_video_probe("abc12345678")
+    wait_for(manager, job.id, {"ready"})
+    manager.start_download(job.id, policy="1080p", shared_quality="upgrade")
+    wait_for(manager, job.id, {"done", "failed"})
+
+    assert seen["shared_policy"] == "1080p"
+    assert seen["quality"] is None
+    manager.close()
+
+
+def test_playlist_download_still_passes_its_quality(
+    tmp_path: Path, monkeypatch,
+):
+    monkeypatch.setattr(jobs_module, "probe_playlist", fake_probe)
+    seen: dict = {}
+    monkeypatch.setattr(jobs_module, "download_probe", _recording_download(seen))
+    manager = JobManager(lib_root(tmp_path))
+    job = manager.create_probe("PLTESTJOBS00000000000000000001")
+    wait_for(manager, job.id, {"ready"})
+    manager.start_download(job.id, policy="1080p")
+    wait_for(manager, job.id, {"done", "failed"})
+
+    assert seen["quality"] == "1080p"
+    assert seen["shared_policy"] == "1080p"
+    manager.close()

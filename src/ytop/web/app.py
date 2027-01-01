@@ -163,6 +163,10 @@ IDLE_CHECK_S = 30.0
 # Silent this long with no job running: flush every library to its drive
 # once, so pulling the stick while the server waits is as safe as after Quit.
 QUIET_FLUSH_S = 60.0
+# While still silent with no job running, flush again this often since the
+# last flush started: threads that are not jobs (the library index, the
+# component updater) can write after the first flush.
+QUIET_REFLUSH_S = 600.0
 # How long a second Quit waits for a flush already under way.
 QUIT_FLUSH_WAIT_S = 120.0
 # How long an installed app update waits for its page to show the result
@@ -342,6 +346,7 @@ def create_app(
     idle_check_s: float = IDLE_CHECK_S,
     closed_grace_s: float = CLOSED_GRACE_S,
     quiet_flush_s: float = QUIET_FLUSH_S,
+    quiet_reflush_s: float = QUIET_REFLUSH_S,
     startup: StartupClock | None = None,
     autoupdate: AutoUpdate | None = None,
     update_poll_s: float = autoupdate_mod.IDLE_POLL_S,
@@ -356,7 +361,8 @@ def create_app(
     a page heartbeat, or ``closed_grace_s`` after a page said it closed and
     none beat since (checked every ``idle_check_s`` against ``clock``); once
     silent for ``quiet_flush_s`` with no job running it flushes the
-    libraries to their drives, once per quiet spell.
+    libraries to their drives, then again every ``quiet_reflush_s`` while
+    the quiet spell lasts with no job running.
     ``startup`` times the start; its line prints once the server is ready.
     ``autoupdate`` runs the component updater on the launch stick's store
     (default: the running stick's, none on a checkout); ``app_updates``
@@ -743,6 +749,8 @@ def create_app(
         quit_done.set()
         stop_server()
 
+    quiet_flush_running = threading.Event()
+
     def quiet_flush() -> None:
         try:
             for ref in libs.libraries():
@@ -751,11 +759,25 @@ def create_app(
             _sync_filesystems()
         except Exception:
             log.exception("flushing while quiet failed")
-        app.state.quiet_flushes += 1
+        finally:
+            app.state.quiet_flushes += 1
+            quiet_flush_running.clear()
 
     def watch_idle() -> None:
         flushed = False  # flushed since the last beat or job
+        last_flush_started: float | None = None
         seen_beat = app.state.last_heartbeat
+
+        def start_quiet_flush() -> None:
+            nonlocal last_flush_started
+            if quiet_flush_running.is_set():
+                return
+            last_flush_started = clock()
+            quiet_flush_running.set()
+            threading.Thread(
+                target=quiet_flush, name="ytop-quiet-flush", daemon=True
+            ).start()
+
         while not idle_stop.wait(idle_check_s):
             if app.state.stopping:
                 return
@@ -768,9 +790,11 @@ def create_app(
             last_beat = app.state.last_heartbeat
             if last_beat != seen_beat:
                 seen_beat, flushed = last_beat, False
+                last_flush_started = None
             active = active_job_count()
             if active:
                 flushed = False  # it writes: flush again once quiet
+                last_flush_started = None
             closed_at = app.state.page_closed_at
             closed = closed_at is not None and closed_at >= last_beat
             silent = clock() - last_beat
@@ -784,8 +808,17 @@ def create_app(
                     )
                     return
             elif silent > quiet_flush_s and active == 0 and not flushed:
-                flushed = True
-                quiet_flush()
+                if not quiet_flush_running.is_set():
+                    flushed = True
+                    start_quiet_flush()
+            elif (
+                flushed
+                and active == 0
+                and last_flush_started is not None
+                and not quiet_flush_running.is_set()
+                and clock() - last_flush_started >= quiet_reflush_s
+            ):
+                start_quiet_flush()
 
     launch_at_start = home if home is not None and home.is_launch else None
     runs_from_cache = portable and _runs_from_cache()

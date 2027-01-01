@@ -846,3 +846,87 @@ def test_forced_fetch_without_alternates_lists_no_missing_tracks(
             == _meta(layout, "PL2", "vidS")["files"]["media"])
     _tracks_resolve(layout, "PL1")
     _tracks_resolve(layout, "PL2")
+
+
+def _video_only_upgrade_retry(tmp_path, two_playlists, monkeypatch, retry_heights,
+                              first_heights=(720,)):
+    """PL1 owns vidS at 240p and PL2 references it; a third playlist is
+    reviewed at the first heights, the first download fails, and the retry
+    offers ``retry_heights`` only."""
+    calls, state, _ = two_playlists
+    layout = make_library(tmp_path)
+    state["pl"] = "PL1"
+    entry = item(1, "vidS")
+    video_240, audio_low = entry.info["formats"]
+    state["items"] = [entry]
+    download_mod.fetch_playlist("PL1", Config(), library_root=layout.root)
+    _add(layout.root, state, "PL2", ["vidS"])
+    calls.clear()
+    probe = _review(layout.root, state, "PL3", ["vidS"])
+    state["items"][0].info["formats"] = [video_240, audio_low] + [
+        _video_at(h) for h in first_heights
+    ]
+    failed: list[str] = []
+
+    def fail_once(video_id, template):
+        if not failed:
+            failed.append(video_id)
+            state["items"][0].info["formats"] = [video_240, audio_low] + [
+                _video_at(h) for h in retry_heights
+            ]
+            raise DownloadError("HTTP Error 403: Forbidden")
+
+    state["on_download"] = fail_once
+    monkeypatch.setattr(download_mod.time, "sleep", lambda s: None)
+    owner_before = _meta(layout, "PL1", "vidS")
+    referrer_before = _meta(layout, "PL2", "vidS")
+    media = find_media(layout, layout.video_meta_dir("PL1", "vidS"))
+    assert media is not None
+    media_before = media.read_bytes()
+    cap = max(first_heights)
+    result = download_mod.download_probe(
+        probe, Config(), library_root=layout.root,
+        quality=f"{cap}p", max_height=cap, upgrade_shared=True,
+    )
+    return (layout, calls, failed, result, media, media_before,
+            owner_before, referrer_before)
+
+
+def test_video_only_shared_upgrade_retry_below_stored_keeps_file(
+    tmp_path, two_playlists, monkeypatch
+):
+    (layout, calls, failed, result, media, media_before, owner_before,
+     referrer_before) = _video_only_upgrade_retry(
+        tmp_path, two_playlists, monkeypatch, (144,)
+    )
+
+    assert failed == ["vidS"]
+    assert calls == []
+    assert result.items[0].status == "skipped"
+    assert result.items[0].error is None
+    assert not layout.partial_dir("vidS").exists()
+    assert media.read_bytes() == media_before
+    assert _meta(layout, "PL1", "vidS") == owner_before
+    assert _meta(layout, "PL2", "vidS") == referrer_before
+    added = _meta(layout, "PL3", "vidS")
+    assert added["files"]["media"] == owner_before["files"]["media"]
+    assert added["format"] == owner_before["format"]
+    assert len(_media_files(layout.root)) == 1
+
+
+def test_video_only_shared_upgrade_retry_between_stored_and_first_downloads(
+    tmp_path, two_playlists, monkeypatch
+):
+    (layout, calls, failed, result, media, media_before, owner_before,
+     referrer_before) = _video_only_upgrade_retry(
+        tmp_path, two_playlists, monkeypatch, (480,)
+    )
+
+    assert failed == ["vidS"]
+    assert calls == ["vidS"]
+    assert result.items[0].status == "downloaded"
+    owner, referrer = _meta(layout, "PL1", "vidS"), _meta(layout, "PL2", "vidS")
+    assert owner["files"]["media"] == referrer["files"]["media"]
+    assert owner["format"]["height"] == referrer["format"]["height"] == 480
+    assert _meta(layout, "PL3", "vidS")["format"]["height"] == 480
+    assert len(_media_files(layout.root)) == 1
